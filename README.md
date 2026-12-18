@@ -6,6 +6,20 @@ Printers that are printing fill the screen, with their camera, progress, time le
 
 Every state is shown with a word and an icon, so you never have to tell states apart by colour.
 
+![One printer printing: a large camera view, its four loaded spools, progress, time left and temperatures, with the idle printers in the strip below](docs/one-printing.png)
+
+| Two printing | Three printing |
+|---|---|
+| ![Two printers printing side by side](docs/two-printing.png) | ![Three printers printing in three columns](docs/three-printing.png) |
+| **A paused print** | **An idle printer tapped forward** |
+| ![The second printer paused on a filament runout, with an orange border and the word Paused](docs/paused.png) | ![An idle printer brought forward next to one that is printing, showing its last job](docs/brought-forward.png) |
+
+Nothing printing:
+
+![Nothing printing: every printer waits in the strip along the bottom](docs/nothing-printing.png)
+
+These were taken on a 1024×600 Raspberry Pi touchscreen. The cameras are live, and the print jobs come from the demo mode described below.
+
 ## What it reads
 
 printer-glance talks to each printer's [Moonraker](https://github.com/Arksine/moonraker) and needs nothing installed on the printers. It works out what each printer has by itself:
