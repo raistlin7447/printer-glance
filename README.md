@@ -1,0 +1,82 @@
+# printer-glance
+
+All your Klipper printers on one screen. It's built for a small touchscreen next to the printers, such as a Raspberry Pi with a 1024×600 display, and works in any browser.
+
+Printers that are printing fill the screen, with their camera, progress, time left, layer, temperatures and loaded filament. Idle and offline printers wait in a strip along the bottom. Tap one to bring it forward, or tap the arrow on a card to send it back. A printer you moved stays where you put it until it starts or finishes a print.
+
+Every state is shown with a word and an icon, so you never have to tell states apart by colour.
+
+## What it reads
+
+printer-glance talks to each printer's [Moonraker](https://github.com/Arksine/moonraker) and needs nothing installed on the printers. It works out what each printer has by itself:
+
+- **Tools:** every `extruder`, `extruder1`, ... in Klipper.
+- **Chamber temperature:** the first `heater_generic`, `temperature_fan` or `temperature_sensor` with "chamber" or "cavity" in its name.
+- **Camera:** the first enabled webcam in Moonraker's webcam list.
+- **Filament colours**, from the first source the printer has:
+  1. Snapmaker U1 firmware's `print_task_config`
+  2. [Armored Turtle AFC](https://github.com/ArmoredTurtle/AFC-Klipper-Add-On) lanes, with the loaded lane marked
+  3. the spool Moonraker's Spoolman integration has active, for single-tool printers
+
+  With none of these, the colour swatches are hidden.
+
+Run `python3 server.py --check` to see what it found on each printer.
+
+## Install
+
+Needs Python 3.11 or newer and nothing else.
+
+```sh
+git clone https://github.com/raistlin7447/printer-glance.git
+cd printer-glance
+cp config.example.toml config.toml   # then list your printers in it
+python3 server.py --check
+python3 server.py
+```
+
+Then open `http://<this machine>:7180/`.
+
+If a printer shows "No access", add this machine to `trusted_clients` in that printer's `moonraker.conf`.
+
+### Start it at boot
+
+Edit `User` and the paths in `deploy/printer-glance.service`, then:
+
+```sh
+sudo cp deploy/printer-glance.service /etc/systemd/system/
+sudo systemctl enable --now printer-glance
+```
+
+### Show it on an attached screen
+
+`deploy/printer-glance-kiosk.service` starts X with Chromium in kiosk mode and keeps the screen from blanking. It replaces KlipperScreen while it runs.
+
+```sh
+sudo cp deploy/printer-glance-kiosk.service /etc/systemd/system/
+sudo systemctl disable --now KlipperScreen     # only if KlipperScreen is installed
+sudo systemctl enable --now printer-glance-kiosk
+```
+
+To switch back, run `sudo systemctl disable --now printer-glance-kiosk`, then `sudo systemctl enable --now KlipperScreen`.
+
+## Configuration
+
+See `config.example.toml`. Each printer needs a `name` and a `moonraker` address. Everything else is optional: an `id`, the camera URL, the chamber sensor, and `camera_keepalive = "snapmaker-monitor"`. Stock Snapmaker firmware stops writing camera frames a few minutes after the camera is opened; the keepalive option keeps them coming.
+
+## Trying layouts
+
+Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused.
+
+## Security
+
+The page and its JSON have no login, and anyone who can reach the port can see the printers' cameras. Run it on a trusted network, or set `bind = "127.0.0.1"` and put it behind a proxy that asks for a password. printer-glance only reads from Moonraker, except for the Snapmaker camera keepalive.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+## License
+
+MIT. See `LICENSE`.

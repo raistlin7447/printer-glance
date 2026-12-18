@@ -1,0 +1,37 @@
+# printer-glance configuration. Copy this file to config.toml next to server.py and edit it.
+
+# Address and port the page is served on. Leave bind as "0.0.0.0" to reach it from other machines.
+bind = "0.0.0.0"
+port = 7180
+
+# Time and date format on the page, as a BCP 47 language tag such as "en-US" or "de-DE".
+# Leave it empty to use the browser's own setting.
+locale = ""
+
+# Seconds between status checks, and between checks of a printer that isn't answering.
+poll_seconds = 2
+offline_poll_seconds = 10
+
+# One [[printer]] section per printer, in the order they appear on screen.
+[[printer]]
+name = "Voron 2.4"
+moonraker = "http://voron.local:7125"
+
+[[printer]]
+name = "Snapmaker U1"
+moonraker = "http://192.168.1.50:7125"
+# Stock Snapmaker firmware only writes camera frames for a few minutes after the camera is opened.
+# This keeps it writing while printer-glance runs.
+camera_keepalive = "snapmaker-monitor"
+
+# Optional settings for any printer:
+#   id = "voron"                  short name for the page's links; made from the name when left out
+#   web = "http://voron.local"    the printer's web interface, used to resolve relative camera URLs;
+#                                 defaults to the Moonraker host on the default HTTP port
+#   camera = "http://voron.local/webcam/?action=snapshot"
+#                                 snapshot URL; when left out, the first enabled webcam in Moonraker is used,
+#                                 and "" turns the camera off
+#   chamber_sensor = "temperature_sensor chamber"
+#                                 Klipper object to show as the chamber temperature; when left out, the first
+#                                 heater_generic, temperature_fan or temperature_sensor with "chamber" or
+#                                 "cavity" in its name is used

@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Printers</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0E1116;color:#E6E9EE;font-family:Inter,"Nunito Sans",Cantarell,"Liberation Sans",system-ui,sans-serif;overflow:hidden;user-select:none;-webkit-user-select:none}
+button{font:inherit;color:inherit;cursor:pointer;-webkit-tap-highlight-color:transparent}
+h2{margin:0}
+#app{width:100vw;height:100vh;padding:12px;display:flex;flex-direction:column;gap:12px}
+#stage{flex:1;min-height:0;display:flex}
+.empty{flex:1;border:1px dashed #2A303B;border-radius:14px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px}
+.empty b{font-size:26px}.empty span{font-size:15px;color:#9AA3AF}
+.card{background:#171B22;border:1px solid #262C36;border-radius:14px;min-width:0}
+.card.attn{border:2px solid #F5A524}
+.card.off{background:#13161C;border-color:#222731}
+.cam{position:relative;background:#000;border-radius:10px;overflow:hidden}
+.cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.cam .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6B7280;font-size:14px;background:#1B1F27}
+.chip{display:inline-flex;align-items:center;gap:6px;font-weight:600;border-radius:999px;white-space:nowrap}
+.chip svg{flex:none}
+.s-printing{background:#12304F;color:#A9D3FF;border:1px solid #12304F}
+.s-attn{background:#F5A524;color:#1A1204;border:1px solid #F5A524}
+.s-idle,.s-done{background:#20262F;color:#C7CDD6;border:1px solid #20262F}
+.s-off{background:transparent;color:#9AA3AF;border:1px solid #3A4250}
+.back{width:44px;height:44px;flex:none;border-radius:10px;background:#20262F;border:1px solid #2E3541;display:inline-flex;align-items:center;justify-content:center}
+.bar{background:#262C36;border-radius:6px;overflow:hidden}.bar i{display:block;height:100%;background:#5AA9FF}
+.attn .bar i{background:#F5A524}
+.muted{color:#9AA3AF}.soft{color:#C7CDD6}.warn{color:#FFD58A;font-weight:600}
+.ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw{border-radius:50%;flex:none;box-shadow:inset 0 0 0 1px #4A5260}
+.sw.none{background:transparent!important;border:2px dashed #4A5260}
+.sw.act{box-shadow:0 0 0 3px #171B22,0 0 0 5px #5AA9FF}
+/* one printer forward */
+.big{flex:1;display:flex;gap:16px;padding:12px}
+.big .left{width:620px;flex:none;display:flex;flex-direction:column;gap:12px}
+.big .cam{width:620px;height:349px}
+.big .tools{display:flex;gap:10px}
+.big .tool{flex:1;min-width:0;display:flex;align-items:center;gap:10px;background:#1B1F27;border-radius:10px;padding:10px 12px}
+.big .tool .sw{width:30px;height:30px}
+.big .right{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px}
+.big .pct{font-size:72px;font-weight:800;line-height:1}
+.big .bar{height:12px}
+/* two or three forward */
+.grid{flex:1;display:grid;gap:12px;min-width:0}
+.col{display:flex;flex-direction:column;overflow:hidden}
+.col .cam{flex:1;min-height:0;border-radius:0}
+.col .info{padding:10px 12px 12px;display:flex;flex-direction:column;gap:7px}
+.col .bar{height:8px}
+.col .sw{width:20px;height:20px}
+.col .sw.act{box-shadow:0 0 0 2px #171B22,0 0 0 4px #5AA9FF}
+/* strip */
+#strip{height:64px;flex:none;display:flex;gap:10px;align-items:stretch}
+.pill{flex:0 1 300px;min-width:0;display:flex;align-items:center;gap:10px;background:#171B22;border:1px solid #262C36;border-radius:12px;padding:0 12px;text-align:left}
+.badge{min-width:40px;height:36px;padding:0 6px;flex:none;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+.clock{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;justify-content:center;flex:none}
+.clock b{font-size:26px}.clock span{font-size:12px;color:#9AA3AF}
+#err{display:none;align-items:center;font-size:14px;color:#FFD58A}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage"></div>
+  <div id="strip"></div>
+</div>
+<script>
+"use strict";
+const POLL_MS = 2000, CAM_MS = 2000, DONE_FORWARD_S = 15 * 60;
+const demo = new URLSearchParams(location.search).get("demo");
+const ICON = {
+  play: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>',
+  pause: '<svg width="11" height="11" viewBox="0 0 12 12"><rect x="2" y="1.5" width="3" height="9" fill="currentColor"/><rect x="7" y="1.5" width="3" height="9" fill="currentColor"/></svg>',
+  alert: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 1 11.5 11h-11z" fill="currentColor"/><rect x="5.3" y="4.2" width="1.4" height="3.6" fill="#1A1204"/><rect x="5.3" y="8.6" width="1.4" height="1.4" fill="#1A1204"/></svg>',
+  check: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m2 6.5 2.6 2.6L10 3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
+  moon: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M8.5 1.5A4.8 4.8 0 1 0 10.5 8 4 4 0 0 1 8.5 1.5z" fill="currentColor"/></svg>',
+  power: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
+  down: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#C7CDD6" stroke-width="2"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>',
+  up: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6B7280" stroke-width="2"><path d="M12 20V9"/><path d="m7 14 5-5 5 5"/><path d="M4 4h16"/></svg>',
+};
+
+let data = null, serverNow = 0, fetchedAt = 0, lastHtml = "", failed = 0, locale;
+const camImg = {}, camOk = {}, camTimer = {};
+let overrides = JSON.parse(localStorage.getItem("overrides") || "{}");
+
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const clock = (t) => new Date(t * 1000).toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
+function dur(s) {
+  if (s == null || !isFinite(s)) return "";
+  const m = Math.max(0, Math.round(s / 60));
+  if (m < 1) return "<1m";
+  return m >= 60 ? `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m` : `${m}m`;
+}
+const now = () => serverNow + (Date.now() - fetchedAt) / 1000;
+// An empty or unknown locale tag falls back to the browser's own format.
+function pickLocale(tag) {
+  try { return tag ? Intl.DateTimeFormat(tag).resolvedOptions().locale : undefined; } catch (e) { return undefined; }
+}
+
+function kind(p) {
+  switch (p.state) {
+    case "printing": return { cls: "s-printing", chip: "Printing", icon: ICON.play, active: true };
+    case "paused": return { cls: "s-attn", chip: "Paused", icon: ICON.pause, active: true, attn: true };
+    case "error": return { cls: "s-attn", chip: "Error", icon: ICON.alert, attn: true };
+    case "klippy": return { cls: "s-attn", chip: "Klipper", icon: ICON.alert, attn: true };
+    case "denied": return { cls: "s-attn", chip: "No access", icon: ICON.alert, attn: true };
+    case "complete": return { cls: "s-done", chip: "Done", icon: ICON.check };
+    case "cancelled": return { cls: "s-done", chip: "Cancelled", icon: ICON.check };
+    case "offline": return { cls: "s-off", chip: "Offline", icon: ICON.power, off: true };
+    default: return { cls: "s-idle", chip: "Idle", icon: ICON.moon };
+  }
+}
+
+// Printing, paused and failed printers come forward on their own, and a completed print stays forward for DONE_FORWARD_S.
+function autoForward(p) {
+  if (["printing", "paused", "error"].includes(p.state)) return true;
+  if (p.state === "complete" && p.last && p.last.end) return now() - p.last.end < DONE_FORWARD_S;
+  return false;
+}
+// A tap overrides the automatic choice until that choice changes (a print starts or ends).
+function isForward(p) {
+  const auto = autoForward(p), o = overrides[p.id];
+  if (o && o.auto === auto) return o.forward;
+  return auto;
+}
+function setForward(id, forward) {
+  const p = data.printers.find((x) => x.id === id);
+  if (!p) return;
+  overrides[id] = { forward, auto: autoForward(p) };
+  localStorage.setItem("overrides", JSON.stringify(overrides));
+  render();
+}
+
+function temps(p) {
+  return (p.temps || []).filter((t) => t.t != null).map((t) => {
+    const heating = t.target && Math.abs(t.target - t.t) > 2;
+    return `${t.label} ${Math.round(t.t)}°${heating ? ` → ${Math.round(t.target)}°` : ""}`;
+  }).join(" · ");
+}
+// The active tool is ringed only while a print runs.
+function swatch(t, printing) {
+  return `<div class="sw ${t.color ? "" : "none"} ${printing && t.active && t.color ? "act" : ""}" style="background:${esc(t.color || "")}"></div>`;
+}
+function camBox(p, cls) {
+  const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access" : !p.cam ? "No camera" : camOk[p.id] === false ? "Camera not answering" : "";
+  return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}</div>`;
+}
+function headline(p) {
+  const k = kind(p), t = now();
+  if (p.state === "printing") return { main: `${Math.floor(p.progress * 100)}%`, sub: p.left != null ? `${dur(p.left)} left` : "" , eta: p.left != null ? `done ${clock(t + p.left)}` : "" };
+  if (p.state === "paused") return { main: `${Math.floor(p.progress * 100)}%`, sub: `paused ${dur(t - p.since)}`, eta: p.left != null ? `${dur(p.left)} left` : "" };
+  return { main: "", sub: "", eta: "", k };
+}
+function lastJob(p) {
+  const j = p.last;
+  if (!j || !j.file) return "No jobs yet";
+  const sameDay = j.end && new Date(j.end * 1000).toDateString() === new Date().toDateString();
+  const when = !j.end ? "" : sameDay ? clock(j.end) : new Date(j.end * 1000).toLocaleDateString(locale, { month: "short", day: "numeric" });
+  const words = { completed: "finished", cancelled: "cancelled", error: "failed", klippy_shutdown: "stopped", klippy_disconnect: "stopped", interrupted: "interrupted" }[j.status] || j.status;
+  return `${j.file}, ${words}${when ? (sameDay ? " at " : " on ") + when : ""}${j.duration ? `, ${dur(j.duration)}` : ""}`;
+}
+function stateText(p) {
+  const k = kind(p);
+  if (k.off) return `<div class="muted">Not answering. Probably switched off.</div>`;
+  if (p.state === "klippy" || p.state === "denied") return `<div class="warn">${esc(p.message)}</div>`;
+  if (p.state === "complete" || p.state === "cancelled") return `<div class="soft">${esc(lastJob(p))}</div>`;
+  return `<div class="soft">Ready to print.<br><span class="muted">Last: ${esc(lastJob(p))}</span></div>`;
+}
+
+function renderBig(p) {
+  const k = kind(p), h = headline(p);
+  const tools = (p.tools || []).map((t) => `<div class="tool">${swatch(t, kind(p).active)}<div style="min-width:0;display:flex;flex-direction:column"><span style="font-size:14px;font-weight:700">${esc(t.label)}</span><span class="muted ell" style="font-size:12px">${esc(t.color ? [t.name, t.type].filter(Boolean).join(" ") || "Loaded" : "Empty")}</span></div></div>`).join("");
+  const body = k.active ? `
+    <div class="muted ell" style="font-size:14px">${esc(p.file)}</div>
+    ${p.state === "paused" && p.message ? `<div class="warn" style="font-size:18px">${esc(p.message)}</div>` : ""}
+    <div class="pct">${h.main}</div>
+    <div class="bar"><i style="width:${(p.progress * 100).toFixed(1)}%"></i></div>
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:28px;font-weight:700">${h.sub}</span><span class="soft" style="font-size:16px">${h.eta}</span></div>
+    ${p.layer ? `<div class="muted" style="font-size:14px">Layer ${p.layer}${p.layers ? " / " + p.layers : ""}${p.multi ? ` · on T${p.tool}` : ""}</div>` : ""}`
+    : p.state === "error" ? `<div class="warn" style="font-size:18px">${esc(p.message || "The print stopped with an error.")}</div><div class="muted ell" style="font-size:14px">${esc(p.file)}</div>`
+    : `<div style="font-size:16px;line-height:1.5">${stateText(p)}</div>`;
+  return `<div class="card big ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
+    <div class="left">${camBox(p, "")}${k.off ? "" : `<div class="tools">${tools}</div>`}</div>
+    <div class="right">
+      <div style="display:flex;align-items:flex-start;gap:10px">
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:8px">
+          <h2 style="font-size:24px">${esc(p.name)}</h2>
+          <span class="chip ${k.cls}" style="align-self:flex-start;font-size:14px;padding:4px 11px">${k.icon}${k.chip}</span>
+        </div>
+        <button class="back" data-back="${p.id}" aria-label="Send ${esc(p.name)} to the strip">${ICON.down}</button>
+      </div>
+      ${body}
+      <div class="soft" style="margin-top:auto;font-size:15px">${temps(p)}</div>
+    </div>
+  </div>`;
+}
+
+function renderCol(p) {
+  const k = kind(p), h = headline(p);
+  const body = k.active ? `
+    <div class="muted ell" style="font-size:13px">${esc(p.file)}</div>
+    ${p.state === "paused" && p.message ? `<div class="warn ell" style="font-size:14px">${esc(p.message)}</div>` : ""}
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:30px;font-weight:800">${h.main}</span><span class="soft" style="font-size:15px">${h.sub}</span></div>
+    <div class="bar"><i style="width:${(p.progress * 100).toFixed(1)}%"></i></div>
+    <div class="muted ell" style="font-size:13px">${[p.layer ? `Layer ${p.layer}${p.layers ? " / " + p.layers : ""}` : "", h.eta].filter(Boolean).join(" · ")}</div>`
+    : p.state === "error" ? `<div class="warn" style="font-size:14px">${esc(p.message || "The print stopped with an error.")}</div>`
+    : `<div style="font-size:14px;line-height:1.45">${stateText(p)}</div>`;
+  const sw = (p.tools || []).map((t) => swatch(t, k.active)).join("");
+  return `<div class="card col ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
+    ${camBox(p, "")}
+    <div class="info">
+      <div style="display:flex;align-items:center;gap:8px">
+        <h2 class="ell" style="font-size:17px;flex:1;min-width:0">${esc(p.name)}</h2>
+        <span class="chip ${k.cls}" style="font-size:12px;padding:3px 9px">${k.icon}${k.chip}</span>
+        <button class="back" data-back="${p.id}" aria-label="Send ${esc(p.name)} to the strip">${ICON.down}</button>
+      </div>
+      ${body}
+      ${k.off ? "" : `<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px 8px"><span class="soft" style="font-size:13px;white-space:nowrap">${temps(p)}</span><div style="display:flex;gap:6px">${sw}</div></div>`}
+    </div>
+  </div>`;
+}
+
+function pill(p) {
+  const k = kind(p);
+  const badge = p.state === "printing" ? `${Math.floor(p.progress * 100)}%` : k.icon;
+  let fact = k.chip;
+  if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
+  else if (p.state === "paused") fact = `Paused ${dur(now() - p.since)}`;
+  else if (p.state === "complete" && p.last && p.last.end) fact = `Done at ${clock(p.last.end)}`;
+  else if (p.state === "standby") { const b = (p.temps || []).find((t) => t.label === "Bed"); fact = `Idle${b && b.t != null ? ` · bed ${Math.round(b.t)}°` : ""}`; }
+  else if (p.state === "klippy") fact = "Klipper not ready";
+  else if (p.state === "denied") fact = "Moonraker refused access";
+  return `<button class="pill" data-bring="${p.id}" aria-label="Bring ${esc(p.name)} forward">
+    <span class="badge ${k.cls}">${badge}</span>
+    <span style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1"><span class="ell" style="font-size:15px;font-weight:600">${esc(p.name)}</span><span class="ell muted" style="font-size:13px">${esc(fact)}</span></span>
+    ${ICON.up}</button>`;
+}
+
+function render() {
+  if (!data) return;
+  const all = data.printers;
+  const fwd = all.filter(isForward), rest = all.filter((p) => !isForward(p));
+  let stage;
+  if (fwd.length === 0) stage = `<div class="empty"><b>Nothing printing</b><span>Tap a printer below to bring it forward.</span></div>`;
+  else if (fwd.length === 1) stage = renderBig(fwd[0]);
+  else stage = `<div class="grid" style="grid-template-columns:repeat(${fwd.length},minmax(0,1fr))">${fwd.map(renderCol).join("")}</div>`;
+  const n = all.filter((p) => p.state === "printing" || p.state === "paused").length;
+  const strip = rest.map(pill).join("") +
+    (rest.length ? "" : `<div style="display:flex;align-items:center;font-size:14px;color:#6B7280;padding-left:4px">All printers are on screen.</div>`) +
+    (failed >= 3 ? `<div style="display:flex;align-items:center;font-size:14px;color:#FFD58A;padding-left:4px">Dashboard server not answering</div>` : "") +
+    `<div class="clock"><b>${clock(Date.now() / 1000)}</b><span>${n ? `${n} of ${all.length} printing` : "nothing printing"}${demo ? " · demo" : ""}</span></div>`;
+  const html = stage + "\u0000" + strip;
+  if (html !== lastHtml) {
+    lastHtml = html;
+    document.getElementById("stage").innerHTML = stage;
+    document.getElementById("strip").innerHTML = strip;
+  }
+  // Keep one <img> per camera and move it into the new layout, so a re-render never blanks a frame.
+  document.querySelectorAll("[data-cam]").forEach((box) => {
+    const id = box.dataset.cam, p = all.find((x) => x.id === id);
+    if (!p.cam || camOk[id] === false) return;
+    if (!camImg[id]) { camImg[id] = new Image(); camImg[id].alt = `${p.name} camera`; }
+    if (camImg[id].parentNode !== box) box.appendChild(camImg[id]);
+  });
+  syncCams(fwd.filter((p) => p.cam).map((p) => p.id));
+}
+
+// camTimer[id] holds the running refresh loop's token; a loop whose token was replaced or removed stops.
+function syncCams(ids) {
+  for (const id of Object.keys(camTimer)) if (!ids.includes(id)) { clearTimeout(camTimer[id].timer); delete camTimer[id]; }
+  for (const id of ids) if (!(id in camTimer)) { camTimer[id] = { timer: 0 }; refreshCam(id, camTimer[id]); }
+}
+async function refreshCam(id, token) {
+  let ok = true;
+  try {
+    const r = await fetch(`/cam/${id}?t=${Date.now()}`, { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status);
+    const url = URL.createObjectURL(await r.blob());
+    const img = camImg[id] || (camImg[id] = new Image());
+    const old = img.src;
+    img.src = url;
+    if (old.startsWith("blob:")) URL.revokeObjectURL(old);
+  } catch (e) { ok = false; }
+  if (camTimer[id] !== token) return;
+  if (camOk[id] !== ok) { camOk[id] = ok; render(); }
+  if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), CAM_MS);
+}
+
+// ?demo=1, 2 or 3 fakes that many printers printing, and ?demo=paused fakes two with the second one paused.
+function applyDemo(printers) {
+  const t = serverNow, paused = demo === "paused", n = paused ? 2 : Number(demo) || 0;
+  const jobs = [
+    { file: "Demo calibration cube", progress: 0.62, left: 4020, layer: 148, layers: 240 },
+    { file: "Demo vase", progress: 0.41, left: 1080, layer: 52, layers: 128 },
+    { file: "Demo bracket", progress: 0.35, left: 3480, layer: 61, layers: 174 },
+  ];
+  const colors = ["#E2DEDB", "#E72F1D", "#2B6CB0", "#F4C032"];
+  return printers.map((p, i) => {
+    if (i >= n || i >= jobs.length) return p;
+    const q = { ...p, ...jobs[i], state: "printing", message: "", since: t - 600, cam: p.cam };
+    if (paused && i === 1) Object.assign(q, { state: "paused", message: "Filament runout", since: t - 240 });
+    q.temps = (p.temps || []).map((x) => x.label === "Nozzle" ? { ...x, t: 215, target: 215 } : x.label === "Bed" ? { ...x, t: 60, target: 60 } : x);
+    if (p.tools) q.tools = p.tools.map((tool, k) => ({ ...tool, color: colors[k % colors.length], type: "PLA", active: k === (p.tools.length > 1 ? 1 : 0) }));
+    q.tool = p.tools && p.tools.length > 1 ? 1 : 0;
+    return q;
+  });
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    const j = await r.json();
+    serverNow = j.now; fetchedAt = Date.now(); failed = 0; locale = pickLocale(j.locale);
+    data = { printers: demo ? applyDemo(j.printers) : j.printers };
+  } catch (e) { failed++; }
+  try { render(); } finally { setTimeout(poll, POLL_MS); }
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-back],[data-bring]");
+  if (!b) return;
+  if (b.dataset.back) setForward(b.dataset.back, false); else setForward(b.dataset.bring, true);
+});
+poll();
+</script>
+</body>
+</html>

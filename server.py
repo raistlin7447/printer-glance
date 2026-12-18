@@ -1,0 +1,584 @@
+#!/usr/bin/env python3
+"""printer-glance: every Klipper printer you own on one screen.
+
+Polls each printer's Moonraker and serves the status page, its JSON and the printers' camera snapshots.
+Standard library only; needs Python 3.11 or newer.
+"""
+
+import argparse
+import base64
+import email.utils
+import json
+import os
+import re
+import socket
+import threading
+import time
+import tomllib
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OFFLINE_AFTER = 3  # failed polls in a row before a printer shows as offline
+HISTORY_S = 60
+UNSETTLED_S = 10  # retry interval while the newest history job still reads in_progress
+SPOOL_S = 60
+CAM_CACHE_S = 1.5
+KEEPALIVE_S = 5
+STALE_FRAME_S = 15  # a Snapmaker monitor frame older than this means the camera monitor stopped
+
+SETTINGS = {"bind": "0.0.0.0", "port": 7180, "locale": "", "poll_seconds": 2.0, "offline_poll_seconds": 10.0}
+PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive"}
+KEEPALIVES = ("", "snapmaker-monitor")
+TYPE_WORDS = {int: "a whole number", float: "a number", str: "text in quotes"}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "printer"
+
+
+def load_config(text):
+    """Parse and check the TOML configuration; raises ValueError with a message for the user."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"config is not valid TOML: {e}") from None
+    unknown = set(raw) - set(SETTINGS) - {"printer"}
+    if unknown:
+        raise ValueError(f"unknown setting: {', '.join(sorted(unknown))}")
+    cfg = dict(SETTINGS)
+    for key, default in SETTINGS.items():
+        if key in raw:
+            if not isinstance(raw[key], type(default)) and not (isinstance(default, float) and isinstance(raw[key], int)):
+                raise ValueError(f"{key} must be {TYPE_WORDS[type(default)]}")
+            cfg[key] = raw[key]
+    if not 1 <= cfg["port"] <= 65535:
+        raise ValueError("port must be between 1 and 65535")
+    printers = raw.get("printer")
+    if not isinstance(printers, list) or not printers:
+        raise ValueError("add at least one [[printer]] section")
+    cfg["printers"], seen = [], set()
+    for n, p in enumerate(printers, 1):
+        if not isinstance(p, dict):
+            raise ValueError(f"printer {n} must be a [[printer]] section")
+        unknown = set(p) - PRINTER_KEYS
+        if unknown:
+            raise ValueError(f"printer {n}: unknown setting: {', '.join(sorted(unknown))}")
+        for key, value in p.items():
+            if not isinstance(value, str):
+                raise ValueError(f"printer {n}: {key} must be text in quotes")
+        if not p.get("name") or not p.get("moonraker"):
+            raise ValueError(f"printer {n}: name and moonraker are required")
+        moonraker = p["moonraker"].rstrip("/")
+        if "://" not in moonraker:
+            moonraker = "http://" + moonraker
+        url = urllib.parse.urlsplit(moonraker)
+        if not url.hostname:
+            raise ValueError(f"printer {n}: moonraker must look like http://host:7125")
+        host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+        if url.port is None and not url.path:
+            moonraker = f"{url.scheme}://{host}:7125"
+        pid = p.get("id") or slug(p["name"])
+        if not re.fullmatch(r"[a-z0-9_-]+", pid):
+            raise ValueError(f"printer {n}: id may use only lowercase letters, digits, - and _")
+        if pid in seen:
+            raise ValueError(f"two printers have the id {pid!r}; give one of them an id")
+        seen.add(pid)
+        if p.get("camera_keepalive", "") not in KEEPALIVES:
+            raise ValueError(f"printer {n}: camera_keepalive must be one of {', '.join(repr(k) for k in KEEPALIVES)}")
+        if p.get("camera_keepalive") and url.scheme != "http":
+            raise ValueError(f"printer {n}: camera_keepalive needs an http:// moonraker address")
+        cfg["printers"].append({
+            "id": pid, "name": p["name"], "moonraker": moonraker,
+            "web": (p.get("web") or f"{url.scheme}://{host}").rstrip("/"),
+            "camera": p.get("camera"),  # None: ask Moonraker; "": no camera
+            "chamber_sensor": p.get("chamber_sensor", ""),
+            "camera_keepalive": p.get("camera_keepalive", ""),
+        })
+    return cfg
+
+
+def find_extruders(objects):
+    """Klipper's extruder objects sorted by tool number."""
+    found = [o for o in objects if re.fullmatch(r"extruder\d*", o)]
+    return sorted(found, key=lambda o: int(o[8:] or 0))
+
+
+def find_chamber(objects):
+    """The first sensor whose name says chamber or cavity, preferring a heater that has a target."""
+    for prefix in ("heater_generic ", "temperature_fan ", "temperature_sensor "):
+        for o in objects:
+            if o.startswith(prefix) and re.search(r"chamber|cavity", o[len(prefix):], re.I):
+                return o
+    return ""
+
+
+def pick_camera(webcams, web):
+    """Snapshot URL of the first enabled webcam Moonraker lists, made absolute against the web interface."""
+    for cam in webcams:
+        url = (cam.get("snapshot_url") or "").strip()
+        if not cam.get("enabled", True) or not url or "your_ip" in url.lower():
+            continue
+        if url.startswith(("http://", "https://")):
+            return url
+        if url.startswith("/"):
+            return web + url
+    return ""
+
+
+def pretty_file(path):
+    """The job's file name without folders and extension; a plate inside a 3MF becomes 'name (plate N)'."""
+    if not path:
+        return ""
+    name, plate = path, None
+    if "/Metadata/plate_" in path:
+        name, _, tail = path.partition("/Metadata/plate_")
+        plate = tail.split(".")[0]
+    name = name.rsplit("/", 1)[-1]
+    while name.lower().endswith((".gcode", ".3mf")):
+        name = name.rsplit(".", 1)[0]
+    return f"{name} (plate {plate})" if plate else name
+
+
+def time_left(progress, duration, estimate):
+    """Seconds left, blending the slicer's estimate with the measured rate in proportion to progress."""
+    slicer = max(0.0, estimate - duration) if estimate else None
+    measured = duration / progress - duration if progress > 0.01 and duration > 0 else None
+    if slicer is not None and measured is not None:
+        return slicer * (1 - progress) + measured * progress
+    return slicer if slicer is not None else measured
+
+
+def hex_color(value):
+    """'#RRGGBB' from a hex colour with or without '#' and alpha, or None for anything else."""
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})(?:[0-9a-fA-F]{2})?", value) if isinstance(value, str) else None
+    return "#" + m.group(1).upper() if m else None
+
+
+def tool_list(status, extruders, spool):
+    """What each tool or lane has loaded, or None when the printer gives no way to know."""
+    task = status.get("print_task_config")
+    if task:  # Snapmaker U1 firmware
+        exist = task.get("filament_exist") or []
+        rgba = task.get("filament_color_rgba") or []
+        types = task.get("filament_type") or []
+        out = []
+        for i in range(len(extruders)):
+            has = i < len(exist) and exist[i] and i < len(rgba)
+            kind = types[i] if has and i < len(types) and types[i] != "NONE" else ""
+            out.append({"color": hex_color(rgba[i]) if has else None, "type": kind, "name": ""})
+        return out
+    lanes = sorted((v for k, v in status.items() if k.startswith("AFC_lane ") and isinstance(v, dict)),
+                   key=lambda v: (v.get("unit") or "", v.get("lane") or 0))
+    if lanes:  # Armored Turtle AFC lanes, which may outnumber the toolheads
+        out = []
+        for lane in lanes:
+            has = bool(lane.get("prep") or lane.get("load") or lane.get("tool_loaded"))
+            kind = lane.get("material") if has and lane.get("material") not in (None, "NONE") else ""
+            out.append({"color": hex_color(lane.get("color")) if has else None, "type": kind, "name": "",
+                        "label": lane.get("map") or lane.get("name") or "", "active": bool(lane.get("tool_loaded"))})
+        return out
+    if len(extruders) == 1 and spool:  # Moonraker's active Spoolman spool
+        return [spool]
+    return None
+
+
+def make_view(cfg, status, extruders, chamber, meta, tools):
+    ps = status.get("print_stats") or {}
+    state = ps.get("state") or "standby"
+    message = ps.get("message") or (status.get("display_status") or {}).get("message") or ""
+    webhooks = status.get("webhooks") or {}
+    if webhooks.get("state") not in (None, "ready"):
+        state, message = "klippy", webhooks.get("state_message") or "Klipper is not ready"
+    active_job = state in ("printing", "paused")
+    progress = ((status.get("display_status") or {}).get("progress")
+                or (status.get("virtual_sdcard") or {}).get("progress") or 0.0)
+    duration = ps.get("print_duration") or 0.0
+
+    active_name = (status.get("toolhead") or {}).get("extruder") or extruders[0]
+    active = extruders.index(active_name) if active_name in extruders else 0
+    nozzle = status.get(active_name) or {}
+    bed = status.get("heater_bed")
+    temps = [{"label": "Nozzle", "t": nozzle.get("temperature"), "target": nozzle.get("target")}]
+    if bed:
+        temps.append({"label": "Bed", "t": bed.get("temperature"), "target": bed.get("target")})
+    if chamber and status.get(chamber):
+        temps.append({"label": "Chamber", "t": status[chamber].get("temperature"), "target": status[chamber].get("target")})
+    if tools is not None:
+        tools = [{"label": f"T{i}" if len(tools) > 1 else "Spool", "active": i == active, **t} for i, t in enumerate(tools)]
+    info = ps.get("info") or {}
+    return {
+        "id": cfg["id"], "name": cfg["name"], "state": state, "message": message,
+        "file": pretty_file(ps.get("filename")), "progress": progress,
+        "left": time_left(progress, duration, meta.get("estimated_time")) if active_job else None,
+        "layer": info.get("current_layer"), "layers": info.get("total_layer") or meta.get("layer_count"),
+        "tool": active, "multi": len(extruders) > 1, "temps": temps, "tools": tools,
+    }
+
+
+def fetch(url, timeout=3, data=None, method=None):
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(), r.headers
+
+
+def moonraker(url, timeout=3, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    return json.loads(fetch(url, timeout, data)[0])["result"]
+
+
+class WebSocket:
+    """Just enough of a websocket client to make one JSON-RPC call to Moonraker."""
+
+    def __init__(self, host, port, path="/websocket"):
+        self.sock = socket.create_connection((host, port), timeout=5)
+        self.buf = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)  # frame bytes received with the handshake stay buffered
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise ConnectionError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
+
+    def _fill(self):
+        chunk = self.sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("websocket closed")
+        self.buf += chunk
+
+    def _take(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def send(self, opcode, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        if n < 126:
+            length = bytes([0x80 | n])
+        elif n < 65536:
+            length = bytes([0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            length = bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        self.sock.sendall(bytes([0x80 | opcode]) + length + mask
+                          + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def message(self):
+        """Next complete text message; answers pings and joins fragments."""
+        parts = []
+        while True:
+            b0, b1 = self._take(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = int.from_bytes(self._take(2), "big")
+            elif n == 127:
+                n = int.from_bytes(self._take(8), "big")
+            fin, opcode, payload = bool(b0 & 0x80), b0 & 0x0F, self._take(n)
+            if opcode == 0x8:
+                raise ConnectionError("websocket closed")
+            if opcode == 0x9:
+                self.send(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            parts.append(payload)
+            if fin:
+                return b"".join(parts).decode(errors="replace")
+
+    def call(self, method, params, timeout=5):
+        """Send one JSON-RPC request and return its reply, skipping notifications."""
+        self.send(0x1, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode())
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg = json.loads(self.message())
+            if msg.get("id") == 1 and "method" not in msg:
+                return msg
+        raise TimeoutError(f"no reply to {method}")
+
+    def close(self):
+        try:
+            self.send(0x8, b"")
+        finally:
+            self.sock.close()
+
+
+class Printer:
+    def __init__(self, cfg, settings):
+        self.cfg = cfg
+        self.settings = settings
+        self.base = cfg["moonraker"]
+        self.lock = threading.Lock()
+        self.view = {"id": cfg["id"], "name": cfg["name"], "state": "offline", "message": "Not checked yet",
+                     "since": time.time(), "cam": False}
+        self.fails = 0
+        self.discovered = False
+        self.extruders, self.chamber, self.query, self.camera_url = ["extruder"], "", "", ""
+        self.meta_for, self.meta = None, {}
+        self.last_job, self.history_at, self.history_state = None, 0.0, None
+        self.spoolman, self.spool, self.spool_at = True, None, 0.0
+        self.keepalive_at, self.restart_at = 0.0, 0.0
+        self.cam_lock = threading.Lock()
+        self.cam_bytes, self.cam_at = None, 0.0
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.view)
+
+    def publish(self, view):
+        with self.lock:
+            old = self.view.get("state")
+            view["since"] = self.view["since"] if old == view["state"] else time.time()
+            self.view = view
+        if old != view["state"]:
+            log(f"{self.cfg['id']}: {old} -> {view['state']}")
+
+    def discover(self):
+        """Learn the printer's tools, chamber sensor and camera; repeated after the printer was offline or Klipper was not ready."""
+        objects = moonraker(f"{self.base}/printer/objects/list")["objects"]
+        self.extruders = find_extruders(objects) or ["extruder"]
+        self.chamber = self.cfg["chamber_sensor"] or find_chamber(objects)
+        names = ["print_stats", "virtual_sdcard", "display_status", "toolhead", "webhooks", *self.extruders]
+        names += [o for o in ("heater_bed", self.chamber) if o and o in objects]
+        names += [o for o in objects if o.startswith("AFC_lane ")]
+        parts = [urllib.parse.quote(n) for n in names]
+        if "print_task_config" in objects:
+            parts.append("print_task_config=filament_exist,filament_color_rgba,filament_type")
+        self.query = "&".join(parts)
+        if self.cfg["camera"] is not None:
+            self.camera_url = self.cfg["camera"]
+        else:
+            try:
+                self.camera_url = pick_camera(moonraker(f"{self.base}/server/webcams/list")["webcams"], self.cfg["web"])
+            except (OSError, ValueError, KeyError):
+                self.camera_url = ""
+        self.spoolman = True
+        self.discovered = True
+        log(f"{self.cfg['id']}: tools {', '.join(self.extruders)}; chamber {self.chamber or 'none'}; "
+            f"camera {self.camera_url or 'none'}")
+
+    def metadata(self, filename):
+        if filename != self.meta_for:
+            self.meta_for, self.meta = filename, {}
+            if filename:
+                try:
+                    self.meta = moonraker(f"{self.base}/server/files/metadata?filename={urllib.parse.quote(filename)}")
+                except (OSError, ValueError, KeyError):
+                    pass
+        return self.meta
+
+    def history(self, state):
+        now = time.time()
+        unsettled = bool(self.last_job and self.last_job["status"] == "in_progress" and state not in ("printing", "paused"))
+        if state != self.history_state or now - self.history_at > (UNSETTLED_S if unsettled else HISTORY_S):
+            self.history_state, self.history_at = state, now
+            try:
+                jobs = moonraker(f"{self.base}/server/history/list?limit=1&order=desc")["jobs"]
+                j = jobs[0] if jobs else None
+                self.last_job = j and {"file": pretty_file(j.get("filename")), "status": j.get("status"),
+                                       "end": j.get("end_time"), "duration": j.get("print_duration")}
+            except (OSError, ValueError, KeyError):
+                pass
+        return self.last_job
+
+    def active_spool(self):
+        """The spool Moonraker's Spoolman integration has active, read through Moonraker's proxy."""
+        now = time.time()
+        if not self.spoolman or now - self.spool_at < SPOOL_S:
+            return self.spool
+        self.spool_at = now
+        try:
+            sid = moonraker(f"{self.base}/server/spoolman/spool_id").get("spool_id")
+            if sid:
+                spool = moonraker(f"{self.base}/server/spoolman/proxy",
+                                  body={"request_method": "GET", "path": f"/v1/spool/{int(sid)}"})
+                f = spool.get("filament") or {}
+                hexes = f.get("color_hex") or (f.get("multi_color_hexes") or "").split(",")[0]
+                self.spool = {"color": hex_color(hexes),
+                              "type": f.get("material") or "", "name": f.get("name") or ""}
+            else:
+                self.spool = None
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                self.spoolman, self.spool = False, None  # no Spoolman on this printer until the next discovery
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return self.spool
+
+    def keep_camera_alive(self):
+        """Snapmaker printers write monitor.jpg only for a few minutes after camera.start_monitor; restart it when stale."""
+        now = time.time()
+        if now - self.keepalive_at < KEEPALIVE_S or not self.camera_url:
+            return
+        self.keepalive_at = now
+        try:
+            _, headers = fetch(self.camera_url, method="HEAD")
+            served, modified = email.utils.parsedate_to_datetime(headers["Date"]), email.utils.parsedate_to_datetime(headers["Last-Modified"])
+            age = (served - modified).total_seconds()
+        except (OSError, TypeError, ValueError, KeyError):
+            age = None  # a missing frame or unreadable dates count as stale
+        if (age is not None and age <= STALE_FRAME_S) or now - self.restart_at < 2 * KEEPALIVE_S:
+            return
+        self.restart_at = now
+        url = urllib.parse.urlsplit(self.base)
+        try:
+            ws = WebSocket(url.hostname, url.port or 80)
+            try:
+                reply = ws.call("camera.start_monitor", {"domain": "lan", "interval": 0})
+            finally:
+                ws.close()
+            log(f"{self.cfg['id']}: camera frame {'missing' if age is None else f'{age:.0f}s old'}, "
+                f"started monitor: {reply.get('result', reply.get('error'))}")
+        except (OSError, ValueError) as e:
+            log(f"{self.cfg['id']}: could not start the camera monitor: {e}")
+
+    def poll(self):
+        try:
+            if not self.discovered:
+                self.discover()
+            status = moonraker(f"{self.base}/printer/objects/query?{self.query}")["status"]
+        except urllib.error.HTTPError as e:
+            self.discovered = False
+            if e.code in (401, 403):
+                self.publish({"id": self.cfg["id"], "name": self.cfg["name"], "state": "denied",
+                              "message": "Moonraker refused access; add this machine to trusted_clients",
+                              "cam": False, "last": self.last_job})
+                return
+            info = moonraker(f"{self.base}/server/info")  # Moonraker answers but Klipper is not ready
+            self.publish({"id": self.cfg["id"], "name": self.cfg["name"], "state": "klippy",
+                          "message": f"Klipper is {info.get('klippy_state', 'not ready')}",
+                          "cam": bool(self.camera_url), "last": self.history("klippy")})
+            return
+        state = (status.get("print_stats") or {}).get("state")
+        filename = (status.get("print_stats") or {}).get("filename") or ""
+        meta = self.metadata(filename) if state in ("printing", "paused") else {}
+        spool = self.active_spool() if len(self.extruders) == 1 else None
+        view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
+                         tool_list(status, self.extruders, spool))
+        view["last"] = self.history(view["state"])
+        view["cam"] = bool(self.camera_url)
+        if view["state"] == "klippy":
+            self.discovered = False
+        self.publish(view)
+        if self.cfg["camera_keepalive"] == "snapmaker-monitor":
+            self.keep_camera_alive()
+
+    def run(self):
+        while True:
+            try:
+                self.poll()
+                self.fails = 0
+            except Exception as e:
+                self.fails += 1
+                if not isinstance(e, (OSError, ValueError, KeyError)) and self.fails == 1:
+                    log(f"{self.cfg['id']}: unexpected error\n{traceback.format_exc()}")
+                elif self.fails == OFFLINE_AFTER:
+                    log(f"{self.cfg['id']}: {e}")
+                if self.fails >= OFFLINE_AFTER:
+                    self.discovered = False
+                    self.publish({"id": self.cfg["id"], "name": self.cfg["name"], "state": "offline",
+                                  "message": "Not answering", "cam": False, "last": self.last_job})
+            offline = self.fails >= OFFLINE_AFTER
+            time.sleep(self.settings["offline_poll_seconds"] if offline else self.settings["poll_seconds"])
+
+    def camera(self):
+        with self.cam_lock:
+            if self.cam_bytes is None or time.time() - self.cam_at > CAM_CACHE_S:
+                self.cam_bytes = fetch(self.camera_url, timeout=4)[0]
+                self.cam_at = time.time()
+            return self.cam_bytes
+
+
+def make_handler(printers, settings):
+    by_id = {p.cfg["id"]: p for p in printers}
+    page = HERE / "static" / "index.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            try:
+                if path in ("/", "/index.html"):
+                    self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/state":
+                    body = {"now": time.time(), "locale": settings["locale"], "printers": [p.snapshot() for p in printers]}
+                    self.reply(200, json.dumps(body).encode(), "application/json")
+                elif path.startswith("/cam/") and path[5:] in by_id:
+                    p = by_id[path[5:]]
+                    if not p.snapshot().get("cam"):
+                        self.reply(503, b"no camera", "text/plain")
+                        return
+                    try:
+                        self.reply(200, p.camera(), "image/jpeg")
+                    except OSError:
+                        self.reply(502, b"camera not answering", "text/plain")
+                else:
+                    self.reply(404, b"not found", "text/plain")
+            except ConnectionError:
+                pass  # the browser closed the connection mid-reply
+
+        def reply(self, code, body, ctype):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    return Handler
+
+
+def check(printers):
+    """Print what printer-glance finds on each printer, for setting up the config."""
+    ok = True
+    for p in printers:
+        try:
+            p.discover()
+            p.poll()
+            v = p.snapshot()
+            tools = v.get("tools")
+            source = "none (no swatches)" if tools is None else ", ".join(t["color"] or "empty" for t in tools)
+            log(f"  state {v['state']}; tool colours {source}")
+        except (OSError, ValueError, KeyError) as e:
+            ok = False
+            log(f"{p.cfg['id']}: cannot reach {p.base}: {e}")
+    return ok
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Every Klipper printer you own on one screen.")
+    parser.add_argument("--config", default=str(HERE / "config.toml"), help="path to config.toml")
+    parser.add_argument("--check", action="store_true", help="test the config against the printers and exit")
+    args = parser.parse_args()
+    try:
+        settings = load_config(Path(args.config).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"{args.config}: {e}")
+    printers = [Printer(c, settings) for c in settings["printers"]]
+    if args.check:
+        raise SystemExit(0 if check(printers) else 1)
+    for p in printers:
+        threading.Thread(target=p.run, daemon=True, name=p.cfg["id"]).start()
+    try:
+        httpd = ThreadingHTTPServer((settings["bind"], settings["port"]), make_handler(printers, settings))
+    except OSError as e:
+        raise SystemExit(f"cannot listen on {settings['bind'] or '*'}:{settings['port']}: {e.strerror or e}")
+    log(f"Serving on {settings['bind'] or '*'}:{settings['port']}")
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

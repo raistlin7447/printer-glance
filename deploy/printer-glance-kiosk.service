@@ -1,0 +1,31 @@
+# Shows printer-glance full screen on a display attached to this machine, using X and Chromium.
+# It stops KlipperScreen while it runs; `sudo systemctl start KlipperScreen` switches back.
+# Edit User and the path, then:
+#   sudo cp printer-glance-kiosk.service /etc/systemd/system/
+#   sudo systemctl disable --now KlipperScreen    (only if KlipperScreen is installed)
+#   sudo systemctl enable --now printer-glance-kiosk
+[Unit]
+Description=printer-glance on the attached screen
+Conflicts=KlipperScreen.service
+After=systemd-user-sessions.service plymouth-quit-wait.service printer-glance.service
+Wants=printer-glance.service
+ConditionPathExists=/dev/tty0
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+User=pi
+ExecStart=/usr/bin/xinit /home/pi/printer-glance/deploy/kiosk.sh -- :0 -nocursor
+UtmpIdentifier=tty7
+UtmpMode=user
+PAMName=%u
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+[Install]
+WantedBy=multi-user.target

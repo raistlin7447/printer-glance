@@ -1,0 +1,17 @@
+# Runs the printer-glance server. Edit User and the paths, then:
+#   sudo cp printer-glance.service /etc/systemd/system/
+#   sudo systemctl enable --now printer-glance
+[Unit]
+Description=printer-glance (printer status page on port 7180)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/printer-glance
+ExecStart=/usr/bin/python3 /home/pi/printer-glance/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
