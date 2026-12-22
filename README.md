@@ -2,7 +2,7 @@
 
 All your Klipper printers on one screen. It's built for a small touchscreen next to the printers, such as a Raspberry Pi with a 1024×600 display, and works in any browser.
 
-Printers that are printing fill the screen, with their camera, the slicer's preview of the print, progress, time left, layer, temperatures and loaded filament. A finished print stays on screen for 15 minutes with how long it took. Idle and offline printers wait in a strip along the bottom. Tap one to bring it forward, or tap the arrow on a card to send it back. A printer you moved stays where you put it until it starts or finishes a print.
+Printers that are printing fill the screen, with their camera, the slicer's preview of the print, progress, time left, layer, temperatures and loaded filament. Until a print's first layer starts, it shows Preparing and what it's heating, with no time estimate. A finished print stays on screen for 15 minutes with how long it took. Idle and offline printers wait in a strip along the bottom. Tap one to bring it forward, or tap the arrow on a card to send it back. A printer you moved stays where you put it until it starts or finishes a print.
 
 Every state is shown with a word and an icon, so you never have to tell states apart by colour.
 
@@ -92,7 +92,7 @@ Each open page is one more WebRTC viewer of the camera, and Fluidd or Mainsail c
 
 ## Trying layouts
 
-Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused.
+Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion.
 
 ## Security
 

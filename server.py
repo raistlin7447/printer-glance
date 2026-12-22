@@ -255,7 +255,8 @@ def tool_list(status, extruders, spool):
     return None
 
 
-def make_view(cfg, status, extruders, chamber, meta, tools):
+def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0):
+    """What the page shows for one printer; `prep_s` is the print time Klipper counted before the first layer."""
     ps = status.get("print_stats") or {}
     state = ps.get("state") or "standby"
     message = ps.get("message") or (status.get("display_status") or {}).get("message") or ""
@@ -263,9 +264,14 @@ def make_view(cfg, status, extruders, chamber, meta, tools):
     if webhooks.get("state") not in (None, "ready"):
         state, message = "klippy", webhooks.get("state_message") or "Klipper is not ready"
     active_job = state in ("printing", "paused")
+    duration = ps.get("print_duration") or 0.0
+    info = ps.get("info") or {}
     progress = ((status.get("display_status") or {}).get("progress")
                 or (status.get("virtual_sdcard") or {}).get("progress") or 0.0)
-    duration = ps.get("print_duration") or 0.0
+    # Klipper's print timer starts at the first extrusion, which some start sequences make well before the first
+    # layer, so a file that reports layers prepares until its first one begins; past 10% of the file it can't be.
+    no_layer_yet = bool(info.get("total_layer")) and not info.get("current_layer") and progress < 0.1
+    preparing = state == "printing" and (duration <= 0 or no_layer_yet)
 
     active_name = (status.get("toolhead") or {}).get("extruder") or extruders[0]
     active = extruders.index(active_name) if active_name in extruders else 0
@@ -278,11 +284,11 @@ def make_view(cfg, status, extruders, chamber, meta, tools):
         temps.append({"label": "Chamber", "t": status[chamber].get("temperature"), "target": status[chamber].get("target")})
     if tools is not None:
         tools = [{"label": f"T{i}" if len(tools) > 1 else "Spool", "active": i == active, **t} for i, t in enumerate(tools)]
-    info = ps.get("info") or {}
     return {
         "id": cfg["id"], "name": cfg["name"], "state": state, "message": message,
         "file": pretty_file(ps.get("filename")), "progress": progress,
-        "left": time_left(progress, duration, meta.get("estimated_time")) if active_job else None,
+        "left": time_left(progress, max(0.0, duration - prep_s), meta.get("estimated_time")) if active_job and not preparing else None,
+        "preparing": preparing,
         "layer": info.get("current_layer"), "layers": info.get("total_layer") or meta.get("layer_count"),
         "tool": active, "multi": len(extruders) > 1, "temps": temps, "tools": tools,
     }
@@ -396,6 +402,7 @@ class Printer:
         self.cam_lock = threading.Lock()
         self.cam_bytes, self.cam_at = None, 0.0
         self.thumb_url, self.thumb_bytes = "", None
+        self.prep_s, self.prep_for = 0.0, None
 
     def snapshot(self):
         with self.lock:
@@ -557,8 +564,12 @@ class Printer:
         filename = (status.get("print_stats") or {}).get("filename") or ""
         meta = self.metadata(filename) if state in ("printing", "paused", "complete", "cancelled", "error") else {}
         spool = self.active_spool() if len(self.extruders) == 1 else None
+        if filename != self.prep_for or state not in ("printing", "paused"):
+            self.prep_s, self.prep_for = 0.0, filename
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
-                         tool_list(status, self.extruders, spool))
+                         tool_list(status, self.extruders, spool), self.prep_s)
+        if view.get("preparing"):
+            self.prep_s = (status.get("print_stats") or {}).get("print_duration") or 0.0
         view["last"] = self.history(view["state"])
         view.update(self.camera_fields())
         view["thumb"] = self.thumb_key() if meta else ""

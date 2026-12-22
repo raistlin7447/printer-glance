@@ -74,6 +74,7 @@ const ICON = {
   play: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>',
   pause: '<svg width="11" height="11" viewBox="0 0 12 12"><rect x="2" y="1.5" width="3" height="9" fill="currentColor"/><rect x="7" y="1.5" width="3" height="9" fill="currentColor"/></svg>',
   alert: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 1 11.5 11h-11z" fill="currentColor"/><rect x="5.3" y="4.2" width="1.4" height="3.6" fill="#1A1204"/><rect x="5.3" y="8.6" width="1.4" height="1.4" fill="#1A1204"/></svg>',
+  prep: '<svg width="11" height="12" viewBox="0 0 11 12"><path d="M1.5 1h8M1.5 11h8M2.5 1c0 3 3 3.5 3 5s-3 2-3 5M8.5 1c0 3-3 3.5-3 5s3 2 3 5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
   check: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m2 6.5 2.6 2.6L10 3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
   moon: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M8.5 1.5A4.8 4.8 0 1 0 10.5 8 4 4 0 0 1 8.5 1.5z" fill="currentColor"/></svg>',
   power: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
@@ -102,7 +103,8 @@ function pickLocale(tag) {
 
 function kind(p) {
   switch (p.state) {
-    case "printing": return { cls: "s-printing", chip: "Printing", icon: ICON.play, active: true };
+    case "printing": return p.preparing ? { cls: "s-printing", chip: "Preparing", icon: ICON.prep, active: true, prep: true }
+      : { cls: "s-printing", chip: "Printing", icon: ICON.play, active: true };
     case "paused": return { cls: "s-attn", chip: "Paused", icon: ICON.pause, active: true, attn: true };
     case "error": return { cls: "s-attn", chip: "Error", icon: ICON.alert, attn: true };
     case "klippy": return { cls: "s-attn", chip: "Klipper", icon: ICON.alert, attn: true };
@@ -184,10 +186,24 @@ function stateText(p) {
   return `<div class="soft">Ready to print.<br><span class="muted">Last: ${esc(lastJob(p))}</span></div>`;
 }
 
+// A print that hasn't reached its first layer shows what the printer is doing instead of progress or a finish time.
+function prepStep(p) {
+  const heating = (p.temps || []).filter((t) => t.target && t.t != null && t.t < t.target - 3);
+  if (!heating.length) return "Homing and calibrating";
+  return "Heating " + heating.map((t) => `the ${t.label.toLowerCase()} to ${Math.round(t.target)}°`).join(" and ");
+}
+function prepBody(p, big) {
+  const m = Math.floor((now() - p.since) / 60);
+  return `<div class="muted ell" style="font-size:${big ? 14 : 13}px">${esc(p.file)}</div>
+    <div style="font-size:${big ? 40 : 26}px;font-weight:800;line-height:1.1">Preparing</div>
+    <div class="soft" style="font-size:${big ? 18 : 14}px">${esc(prepStep(p))}</div>
+    <div class="muted" style="font-size:${big ? 14 : 13}px">Started ${m < 1 ? "just now" : `${dur(now() - p.since)} ago`}</div>`;
+}
+
 function renderBig(p) {
   const k = kind(p), h = headline(p);
   const tools = (p.tools || []).map((t) => `<div class="tool">${swatch(t, kind(p).active)}<div style="min-width:0;display:flex;flex-direction:column"><span style="font-size:14px;font-weight:700">${esc(t.label)}</span><span class="muted ell" style="font-size:12px">${esc(t.color ? [t.name, t.type].filter(Boolean).join(" ") || "Loaded" : "Empty")}</span></div></div>`).join("");
-  const body = k.active ? `
+  const body = k.prep ? prepBody(p, true) : k.active ? `
     <div class="muted ell" style="font-size:14px">${esc(p.file)}</div>
     ${p.state === "paused" && p.message ? `<div class="warn" style="font-size:18px">${esc(p.message)}</div>` : ""}
     <div class="pct">${h.main}</div>
@@ -215,7 +231,7 @@ function renderBig(p) {
 
 function renderCol(p) {
   const k = kind(p), h = headline(p);
-  const body = k.active ? `
+  const body = k.prep ? prepBody(p, false) : k.active ? `
     <div class="muted ell" style="font-size:13px">${esc(p.file)}</div>
     ${p.state === "paused" && p.message ? `<div class="warn ell" style="font-size:14px">${esc(p.message)}</div>` : ""}
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:30px;font-weight:800">${h.main}</span><span class="soft" style="font-size:15px">${h.sub}</span></div>
@@ -241,9 +257,10 @@ function renderCol(p) {
 
 function pill(p) {
   const k = kind(p);
-  const badge = p.state === "printing" ? `${Math.floor(p.progress * 100)}%` : k.icon;
+  const badge = p.state === "printing" && !k.prep ? `${Math.floor(p.progress * 100)}%` : k.icon;
   let fact = k.chip;
-  if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
+  if (k.prep) fact = `Preparing · ${prepStep(p).toLowerCase()}`;
+  else if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
   else if (p.state === "paused") fact = `Paused ${dur(now() - p.since)}`;
   else if (p.state === "complete" && p.last) fact = ["Done", p.last.end ? whenText(p.last.end) : "", p.last.duration ? `· took ${dur(p.last.duration)}` : ""].filter(Boolean).join(" ");
   else if (p.state === "standby") { const b = (p.temps || []).find((t) => t.label === "Bed"); fact = `Idle${b && b.t != null ? ` · bed ${Math.round(b.t)}°` : ""}`; }
@@ -402,9 +419,10 @@ async function refreshCam(id, token) {
   if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), snapshotMs);
 }
 
-// ?demo=1, 2 or 3 fakes that many printers printing, and ?demo=paused fakes two with the second one paused.
+// ?demo=1, 2 or 3 fakes that many printers printing, ?demo=paused fakes two with the second one paused, and
+// ?demo=preparing fakes one heating before its first extrusion.
 function applyDemo(printers) {
-  const t = serverNow, paused = demo === "paused", n = paused ? 2 : Number(demo) || 0;
+  const t = serverNow, paused = demo === "paused", preparing = demo === "preparing", n = paused ? 2 : preparing ? 1 : Number(demo) || 0;
   const jobs = [
     { file: "Demo calibration cube", progress: 0.62, left: 4020, layer: 148, layers: 240 },
     { file: "Demo vase", progress: 0.41, left: 1080, layer: 52, layers: 128 },
@@ -415,9 +433,11 @@ function applyDemo(printers) {
     if (i >= n || i >= jobs.length) return p;
     const q = { ...p, ...jobs[i], state: "printing", message: "", since: t - 600, cam: p.cam };
     if (paused && i === 1) Object.assign(q, { state: "paused", message: "Filament runout", since: t - 240 });
+    if (preparing) Object.assign(q, { preparing: true, progress: 0, left: null, layer: null, since: t - 150 });
     q.temps = (p.temps || []).map((x) => x.label === "Nozzle" ? { ...x, t: 215, target: 215 } : x.label === "Bed" ? { ...x, t: 60, target: 60 } : x);
     if (p.tools) q.tools = p.tools.map((tool, k) => ({ ...tool, color: colors[k % colors.length], type: "PLA", active: k === (p.tools.length > 1 ? 1 : 0) }));
     q.tool = p.tools && p.tools.length > 1 ? 1 : 0;
+    if (preparing) q.temps = q.temps.map((x) => x.label === "Nozzle" ? { ...x, t: 150 } : x);
     return q;
   });
 }

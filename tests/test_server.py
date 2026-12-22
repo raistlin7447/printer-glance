@@ -191,6 +191,28 @@ class View(unittest.TestCase):
         self.assertEqual([(t["label"], t["active"]) for t in v["tools"]], [("T0", False), ("T1", True)])
         self.assertAlmostEqual(v["left"], 1800)
 
+    def test_no_time_left_until_the_first_extrusion(self):
+        v = server.make_view(PRINTER, self.status(print_duration=0.0), ["extruder"], "", {"estimated_time": 3600}, None)
+        self.assertEqual((v["state"], v["preparing"], v["left"]), ("printing", True, None))
+        v = server.make_view(PRINTER, self.status(), ["extruder"], "", {"estimated_time": 3600}, None)
+        self.assertFalse(v["preparing"])
+        self.assertIsNotNone(v["left"])
+
+    def test_early_extrusion_still_prepares_until_the_first_layer(self):
+        st = self.status(print_duration=150.0, info={"current_layer": 0, "total_layer": 45})
+        st["display_status"]["progress"] = 0.01
+        v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 3600}, None)
+        self.assertEqual((v["preparing"], v["left"]), (True, None))
+        st = self.status(print_duration=150.0, info={"current_layer": None, "total_layer": None})
+        self.assertFalse(server.make_view(PRINTER, st, ["extruder"], "", {}, None)["preparing"])
+        st = self.status(print_duration=150.0, info={"current_layer": None, "total_layer": 45})  # never reports a layer
+        self.assertFalse(server.make_view(PRINTER, st, ["extruder"], "", {}, None)["preparing"])
+
+    def test_time_left_leaves_out_the_preparation(self):
+        st = self.status(print_duration=900.0)  # 25% done, of which 300 s were before the first layer
+        v = server.make_view(PRINTER, st, ["extruder"], "", {}, None, prep_s=300.0)
+        self.assertAlmostEqual(v["left"], 1800)
+
     def test_idle_has_no_time_left_and_klipper_errors_win(self):
         v = server.make_view(PRINTER, self.status(state="standby"), ["extruder"], "", {}, None)
         self.assertIsNone(v["left"])
