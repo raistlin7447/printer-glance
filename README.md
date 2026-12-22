@@ -2,7 +2,7 @@
 
 All your Klipper printers on one screen. It's built for a small touchscreen next to the printers, such as a Raspberry Pi with a 1024×600 display, and works in any browser.
 
-Printers that are printing fill the screen, with their camera, progress, time left, layer, temperatures and loaded filament. Idle and offline printers wait in a strip along the bottom. Tap one to bring it forward, or tap the arrow on a card to send it back. A printer you moved stays where you put it until it starts or finishes a print.
+Printers that are printing fill the screen, with their camera, the slicer's preview of the print, progress, time left, layer, temperatures and loaded filament. Until a print's first layer starts, it shows Preparing and what it's heating. Its time left is the slicer's estimate plus the rest of the printer's usual preparation, learned from its last five prints and kept in `printer-glance-state.json` next to the config. A finished print stays on screen for 15 minutes with how long it took. Idle and offline printers wait in a strip along the bottom. Tap one to bring it forward, or tap the arrow on a card to send it back. A printer you moved stays where you put it until it starts or finishes a print.
 
 Every state is shown with a word and an icon, so you never have to tell states apart by colour.
 
@@ -63,7 +63,7 @@ sudo systemctl enable --now printer-glance
 
 ### Show it on an attached screen
 
-`deploy/printer-glance-kiosk.service` starts X with Chromium in kiosk mode and keeps the screen from blanking. It replaces KlipperScreen while it runs.
+`deploy/printer-glance-kiosk.service` starts X with Chromium in kiosk mode. It replaces KlipperScreen while it runs. When no printer needs watching, the display sleeps after `screen_sleep_minutes` without a touch. A tap wakes it without pressing anything on the page, and a print starting turns it back on. Set `stay_on_while_printing = false` to let it sleep during prints too.
 
 ```sh
 sudo cp deploy/printer-glance-kiosk.service /etc/systemd/system/
@@ -77,9 +77,33 @@ To switch back, run `sudo systemctl disable --now printer-glance-kiosk`, then `s
 
 See `config.example.toml`. Each printer needs a `name` and a `moonraker` address. Everything else is optional: an `id`, the camera URL, the chamber sensor, and `camera_keepalive = "snapmaker-monitor"`. Stock Snapmaker firmware stops writing camera frames a few minutes after the camera is opened; the keepalive option keeps them coming.
 
+## Settings on the screen
+
+The gear button next to the clock opens a settings panel with large touch controls. It covers:
+- how long until the screen sleeps, and whether it stays on during prints;
+- how long a finished print stays up;
+- how often still pictures refresh, and the MJPEG frame-rate cap;
+- whether to learn preparation times;
+- each printer's camera (live video or still pictures) and slicer preview.
+
+Changes apply at once and are saved in `printer-glance-settings.json` next to `config.toml`, where they win over the file's values. Printers, addresses and everything else stay in `config.toml`. Anyone who can open the page can change these settings.
+
+## Live video
+
+Printers on screen play their camera live when Moonraker lists a stream the page can play:
+
+- **WebRTC from camera-streamer**, such as paxx's Snapmaker U1 firmware or Crowsnest. This is full motion at the camera's own rate. The server passes the WebRTC handshake to the camera, and the video then goes straight from the printer to the browser on your local network.
+- **MJPEG from mjpg-streamer**, which the server passes on, dropping frames above the `fps` setting.
+
+Every other camera shows a still picture every `snapshot_seconds`. So does a stream that fails, until it's tried again 15 seconds later. Set `video = "snapshot"` for a printer to turn its live video off.
+
+A Raspberry Pi 5 decodes the video in software. Three 1080p 30 fps streams used about a third of its CPU in testing.
+
+Each open page is one more WebRTC viewer of the camera, and Fluidd or Mainsail count too. A Snapmaker U1 running paxx's firmware froze when three viewers watched at once.
+
 ## Trying layouts
 
-Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused.
+Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion.
 
 ## Security
 

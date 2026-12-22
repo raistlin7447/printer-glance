@@ -17,10 +17,12 @@ h2{margin:0}
 .card.attn{border:2px solid #F5A524}
 .card.off{background:#13161C;border-color:#222731}
 .cam{position:relative;background:#000;border-radius:10px;overflow:hidden}
-.cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.cam img,.cam video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.cam img.thumb{inset:auto 8px 8px auto;width:28%;max-width:130px;height:auto;aspect-ratio:1;background:rgba(14,17,22,.85);border:1px solid #2E3541;border-radius:10px;padding:6px;box-sizing:border-box;z-index:2}
 .cam .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6B7280;font-size:14px;background:#1B1F27}
 .chip{display:inline-flex;align-items:center;gap:6px;font-weight:600;border-radius:999px;white-space:nowrap}
-.chip svg{flex:none}
+.chip svg{flex:none;width:1.25em;height:1.25em}
+.badge svg{width:20px;height:20px}
 .s-printing{background:#12304F;color:#A9D3FF;border:1px solid #12304F}
 .s-attn{background:#F5A524;color:#1A1204;border:1px solid #F5A524}
 .s-idle,.s-done{background:#20262F;color:#C7CDD6;border:1px solid #20262F}
@@ -55,33 +57,58 @@ h2{margin:0}
 #strip{height:64px;flex:none;display:flex;gap:10px;align-items:stretch}
 .pill{flex:0 1 300px;min-width:0;display:flex;align-items:center;gap:10px;background:#171B22;border:1px solid #262C36;border-radius:12px;padding:0 12px;text-align:left}
 .badge{min-width:40px;height:36px;padding:0 6px;flex:none;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
-.clock{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;justify-content:center;flex:none}
+.corner{margin-left:auto;display:flex;align-items:center;gap:12px;flex:none}
+.clock{display:flex;flex-direction:column;align-items:flex-end;justify-content:center}
 .clock b{font-size:26px}.clock span{font-size:12px;color:#9AA3AF}
-#err{display:none;align-items:center;font-size:14px;color:#FFD58A}
+.gear{width:48px;height:48px;border-radius:12px;background:#171B22;border:1px solid #262C36;display:inline-flex;align-items:center;justify-content:center}
+/* settings panel */
+#settings{position:fixed;inset:0;z-index:20;background:#0E1116;display:flex;flex-direction:column;padding:12px 16px;gap:10px}
+#settings[hidden]{display:none}
+.set-head{display:flex;align-items:center;justify-content:space-between}
+.set-head b{font-size:24px}
+.set-done{height:48px;padding:0 22px;border-radius:12px;background:#12304F;color:#A9D3FF;border:1px solid #2B5C8C;font-size:17px;font-weight:700}
+.set-body{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:14px;padding-bottom:12px}
+.set-body h3{margin:0 0 6px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#9AA3AF}
+.set-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px;padding:4px 14px;background:#171B22;border:1px solid #262C36;border-radius:12px;margin-bottom:6px}
+.set-row>span{font-size:16px}
+.stepper{display:flex;align-items:center;gap:8px}
+.stepper b{min-width:96px;text-align:center;font-size:18px}
+.stepper button,.seg button{height:44px;border-radius:10px;background:#20262F;border:1px solid #2E3541;font-size:16px}
+.stepper button{width:52px;font-size:24px;line-height:1}
+.stepper button:disabled{opacity:.35}
+.seg{display:flex;gap:6px}
+.seg button{padding:0 14px;color:#C7CDD6;display:inline-flex;align-items:center;gap:6px}
+.seg button.on{background:#12304F;color:#E6E9EE;border-color:#5AA9FF;font-weight:700}
+.set-error{color:#FFD58A;font-size:15px}
 </style>
 </head>
 <body>
 <div id="app">
   <div id="stage"></div>
   <div id="strip"></div>
+  <div id="settings" hidden></div>
 </div>
 <script>
 "use strict";
-const POLL_MS = 2000, CAM_MS = 2000, DONE_FORWARD_S = 15 * 60;
+const POLL_MS = 2000, LIVE_RETRY_MS = 15000;
+let doneS = 15 * 60, stayOnWhilePrinting = true;
 const demo = new URLSearchParams(location.search).get("demo");
 const ICON = {
   play: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>',
   pause: '<svg width="11" height="11" viewBox="0 0 12 12"><rect x="2" y="1.5" width="3" height="9" fill="currentColor"/><rect x="7" y="1.5" width="3" height="9" fill="currentColor"/></svg>',
   alert: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 1 11.5 11h-11z" fill="currentColor"/><rect x="5.3" y="4.2" width="1.4" height="3.6" fill="#1A1204"/><rect x="5.3" y="8.6" width="1.4" height="1.4" fill="#1A1204"/></svg>',
+  prep: '<svg width="11" height="12" viewBox="0 0 11 12"><path d="M1.5 1h8M1.5 11h8M2.5 1c0 3 3 3.5 3 5s-3 2-3 5M8.5 1c0 3-3 3.5-3 5s3 2 3 5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
   check: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="m2 6.5 2.6 2.6L10 3.5" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
-  moon: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M8.5 1.5A4.8 4.8 0 1 0 10.5 8 4 4 0 0 1 8.5 1.5z" fill="currentColor"/></svg>',
+  idle: '<svg width="12" height="12" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.3" fill="none" stroke="currentColor" stroke-width="1.9"/></svg>',
   power: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
   down: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#C7CDD6" stroke-width="2"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>',
+  gear: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#C7CDD6" stroke-width="1.6" stroke-linejoin="round"><path d="M19.18 10.22L22.07 10.40L22.07 13.60L19.18 13.78A7.4 7.4 0 0 1 18.34 15.82L18.34 15.82L20.25 18.00L18.00 20.25L15.82 18.34A7.4 7.4 0 0 1 13.78 19.18L13.78 19.18L13.60 22.07L10.40 22.07L10.22 19.18A7.4 7.4 0 0 1 8.18 18.34L8.18 18.34L6.00 20.25L3.75 18.00L5.66 15.82A7.4 7.4 0 0 1 4.82 13.78L4.82 13.78L1.93 13.60L1.93 10.40L4.82 10.22A7.4 7.4 0 0 1 5.66 8.18L5.66 8.18L3.75 6.00L6.00 3.75L8.18 5.66A7.4 7.4 0 0 1 10.22 4.82L10.22 4.82L10.40 1.93L13.60 1.93L13.78 4.82A7.4 7.4 0 0 1 15.82 5.66L15.82 5.66L18.00 3.75L20.25 6.00L18.34 8.18A7.4 7.4 0 0 1 19.18 10.22Z"/><circle cx="12" cy="12" r="3.2"/></svg>',
   up: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6B7280" stroke-width="2"><path d="M12 20V9"/><path d="m7 14 5-5 5 5"/><path d="M4 4h16"/></svg>',
 };
 
 let data = null, serverNow = 0, fetchedAt = 0, lastHtml = "", failed = 0, locale;
-const camImg = {}, camOk = {}, camTimer = {};
+const camImg = {}, camOk = {}, camTimer = {}, live = {}, liveFailedAt = {}, croppedThumbs = {};
+let snapshotMs = 2000, sleepMs = 0, lastInput = Date.now(), wakeLock = null, wakePending = false, swallowUntil = 0;
 let overrides = JSON.parse(localStorage.getItem("overrides") || "{}");
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -100,7 +127,8 @@ function pickLocale(tag) {
 
 function kind(p) {
   switch (p.state) {
-    case "printing": return { cls: "s-printing", chip: "Printing", icon: ICON.play, active: true };
+    case "printing": return p.preparing ? { cls: "s-printing", chip: "Preparing", icon: ICON.prep, active: true, prep: true }
+      : { cls: "s-printing", chip: "Printing", icon: ICON.play, active: true };
     case "paused": return { cls: "s-attn", chip: "Paused", icon: ICON.pause, active: true, attn: true };
     case "error": return { cls: "s-attn", chip: "Error", icon: ICON.alert, attn: true };
     case "klippy": return { cls: "s-attn", chip: "Klipper", icon: ICON.alert, attn: true };
@@ -108,14 +136,14 @@ function kind(p) {
     case "complete": return { cls: "s-done", chip: "Done", icon: ICON.check };
     case "cancelled": return { cls: "s-done", chip: "Cancelled", icon: ICON.check };
     case "offline": return { cls: "s-off", chip: "Offline", icon: ICON.power, off: true };
-    default: return { cls: "s-idle", chip: "Idle", icon: ICON.moon };
+    default: return { cls: "s-idle", chip: "Idle", icon: ICON.idle };
   }
 }
 
-// Printing, paused and failed printers come forward on their own, and a completed print stays forward for DONE_FORWARD_S.
+// Printing, paused and failed printers come forward on their own, and a completed print stays forward for done_minutes.
 function autoForward(p) {
   if (["printing", "paused", "error"].includes(p.state)) return true;
-  if (p.state === "complete" && p.last && p.last.end) return now() - p.last.end < DONE_FORWARD_S;
+  if (p.state === "complete" && p.last && p.last.end) return now() - p.last.end < doneS;
   return false;
 }
 // A tap overrides the automatic choice until that choice changes (a print starts or ends).
@@ -143,8 +171,11 @@ function swatch(t, printing) {
   return `<div class="sw ${t.color ? "" : "none"} ${printing && t.active && t.color ? "act" : ""}" style="background:${esc(t.color || "")}"></div>`;
 }
 function camBox(p, cls) {
-  const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access" : !p.cam ? "No camera" : camOk[p.id] === false ? "Camera not answering" : "";
-  return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}</div>`;
+  const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access"
+    : !p.cam ? "No camera" : !wantsLive(p) && camOk[p.id] === false ? "Camera not answering" : "";
+  const src = croppedThumbs[p.thumb] || `/thumb/${p.id}?v=${p.thumb}`;
+  const thumb = p.thumb ? `<img class="thumb" data-thumb="${p.thumb}" src="${src}" alt="Sliced preview of ${esc(p.file)}">` : "";
+  return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}${thumb}</div>`;
 }
 function headline(p) {
   const k = kind(p), t = now();
@@ -152,26 +183,52 @@ function headline(p) {
   if (p.state === "paused") return { main: `${Math.floor(p.progress * 100)}%`, sub: `paused ${dur(t - p.since)}`, eta: p.left != null ? `${dur(p.left)} left` : "" };
   return { main: "", sub: "", eta: "", k };
 }
+// "at 9:12 PM" today, "on Dec 1" before that.
+function whenText(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString() ? `at ${clock(t)}` : `on ${d.toLocaleDateString(locale, { month: "short", day: "numeric" })}`;
+}
 function lastJob(p) {
   const j = p.last;
   if (!j || !j.file) return "No jobs yet";
-  const sameDay = j.end && new Date(j.end * 1000).toDateString() === new Date().toDateString();
-  const when = !j.end ? "" : sameDay ? clock(j.end) : new Date(j.end * 1000).toLocaleDateString(locale, { month: "short", day: "numeric" });
   const words = { completed: "finished", cancelled: "cancelled", error: "failed", klippy_shutdown: "stopped", klippy_disconnect: "stopped", interrupted: "interrupted" }[j.status] || j.status;
-  return `${j.file}, ${words}${when ? (sameDay ? " at " : " on ") + when : ""}${j.duration ? `, ${dur(j.duration)}` : ""}`;
+  return `${j.file}, ${words}${j.end ? " " + whenText(j.end) : ""}${j.duration ? `, ${dur(j.duration)}` : ""}`;
+}
+// A finished or cancelled print: how long it took and when it ended.
+function doneBody(p, big) {
+  const j = p.last || {};
+  const ended = `${p.state === "complete" ? "Finished" : "Cancelled"}${j.end ? " " + whenText(j.end) : ""}`;
+  return `<div class="muted ell" style="font-size:${big ? 14 : 13}px">${esc(p.file || j.file)}</div>
+    ${j.duration ? `<div style="font-size:${big ? 30 : 22}px;font-weight:700">Took ${dur(j.duration)}</div>` : ""}
+    <div class="soft" style="font-size:${big ? 16 : 14}px">${esc(ended)}</div>`;
 }
 function stateText(p) {
   const k = kind(p);
   if (k.off) return `<div class="muted">Not answering. Probably switched off.</div>`;
   if (p.state === "klippy" || p.state === "denied") return `<div class="warn">${esc(p.message)}</div>`;
-  if (p.state === "complete" || p.state === "cancelled") return `<div class="soft">${esc(lastJob(p))}</div>`;
   return `<div class="soft">Ready to print.<br><span class="muted">Last: ${esc(lastJob(p))}</span></div>`;
+}
+
+// A print that hasn't reached its first layer shows what the printer is doing instead of progress.
+function prepStep(p) {
+  const heating = (p.temps || []).filter((t) => t.target && t.t != null && t.t < t.target - 3);
+  if (!heating.length) return "Homing and calibrating";
+  return "Heating " + heating.map((t) => `the ${t.label.toLowerCase()} to ${Math.round(t.target)}°`).join(" and ");
+}
+function prepBody(p, big) {
+  const m = Math.floor((now() - p.since) / 60);
+  return `<div class="muted ell" style="font-size:${big ? 14 : 13}px">${esc(p.file)}</div>
+    <div style="font-size:${big ? 40 : 26}px;font-weight:800;line-height:1.1">Preparing</div>
+    <div class="soft" style="font-size:${big ? 18 : 14}px">${esc(prepStep(p))}</div>
+    ${p.left != null ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:${big ? 28 : 15}px;font-weight:700">${dur(p.left)} left</span><span class="soft" style="font-size:${big ? 16 : 13}px">done ${clock(now() + p.left)}</span></div>` : ""}
+    <div class="muted" style="font-size:${big ? 14 : 13}px">Started ${m < 1 ? "just now" : `${dur(now() - p.since)} ago`}</div>`;
 }
 
 function renderBig(p) {
   const k = kind(p), h = headline(p);
   const tools = (p.tools || []).map((t) => `<div class="tool">${swatch(t, kind(p).active)}<div style="min-width:0;display:flex;flex-direction:column"><span style="font-size:14px;font-weight:700">${esc(t.label)}</span><span class="muted ell" style="font-size:12px">${esc(t.color ? [t.name, t.type].filter(Boolean).join(" ") || "Loaded" : "Empty")}</span></div></div>`).join("");
-  const body = k.active ? `
+  const body = k.prep ? prepBody(p, true) : k.active ? `
     <div class="muted ell" style="font-size:14px">${esc(p.file)}</div>
     ${p.state === "paused" && p.message ? `<div class="warn" style="font-size:18px">${esc(p.message)}</div>` : ""}
     <div class="pct">${h.main}</div>
@@ -179,6 +236,7 @@ function renderBig(p) {
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:28px;font-weight:700">${h.sub}</span><span class="soft" style="font-size:16px">${h.eta}</span></div>
     ${p.layer ? `<div class="muted" style="font-size:14px">Layer ${p.layer}${p.layers ? " / " + p.layers : ""}${p.multi ? ` · on T${p.tool}` : ""}</div>` : ""}`
     : p.state === "error" ? `<div class="warn" style="font-size:18px">${esc(p.message || "The print stopped with an error.")}</div><div class="muted ell" style="font-size:14px">${esc(p.file)}</div>`
+    : p.state === "complete" || p.state === "cancelled" ? doneBody(p, true)
     : `<div style="font-size:16px;line-height:1.5">${stateText(p)}</div>`;
   return `<div class="card big ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
     <div class="left">${camBox(p, "")}${k.off ? "" : `<div class="tools">${tools}</div>`}</div>
@@ -198,13 +256,14 @@ function renderBig(p) {
 
 function renderCol(p) {
   const k = kind(p), h = headline(p);
-  const body = k.active ? `
+  const body = k.prep ? prepBody(p, false) : k.active ? `
     <div class="muted ell" style="font-size:13px">${esc(p.file)}</div>
     ${p.state === "paused" && p.message ? `<div class="warn ell" style="font-size:14px">${esc(p.message)}</div>` : ""}
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:30px;font-weight:800">${h.main}</span><span class="soft" style="font-size:15px">${h.sub}</span></div>
     <div class="bar"><i style="width:${(p.progress * 100).toFixed(1)}%"></i></div>
     <div class="muted ell" style="font-size:13px">${[p.layer ? `Layer ${p.layer}${p.layers ? " / " + p.layers : ""}` : "", h.eta].filter(Boolean).join(" · ")}</div>`
     : p.state === "error" ? `<div class="warn" style="font-size:14px">${esc(p.message || "The print stopped with an error.")}</div>`
+    : p.state === "complete" || p.state === "cancelled" ? doneBody(p, false)
     : `<div style="font-size:14px;line-height:1.45">${stateText(p)}</div>`;
   const sw = (p.tools || []).map((t) => swatch(t, k.active)).join("");
   return `<div class="card col ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
@@ -223,11 +282,12 @@ function renderCol(p) {
 
 function pill(p) {
   const k = kind(p);
-  const badge = p.state === "printing" ? `${Math.floor(p.progress * 100)}%` : k.icon;
+  const badge = p.state === "printing" && !k.prep ? `${Math.floor(p.progress * 100)}%` : k.icon;
   let fact = k.chip;
-  if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
+  if (k.prep) fact = `Preparing · ${p.left != null ? `${dur(p.left)} left` : prepStep(p).toLowerCase()}`;
+  else if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
   else if (p.state === "paused") fact = `Paused ${dur(now() - p.since)}`;
-  else if (p.state === "complete" && p.last && p.last.end) fact = `Done at ${clock(p.last.end)}`;
+  else if (p.state === "complete" && p.last) fact = ["Done", p.last.end ? whenText(p.last.end) : "", p.last.duration ? `· took ${dur(p.last.duration)}` : ""].filter(Boolean).join(" ");
   else if (p.state === "standby") { const b = (p.temps || []).find((t) => t.label === "Bed"); fact = `Idle${b && b.t != null ? ` · bed ${Math.round(b.t)}°` : ""}`; }
   else if (p.state === "klippy") fact = "Klipper not ready";
   else if (p.state === "denied") fact = "Moonraker refused access";
@@ -249,22 +309,120 @@ function render() {
   const strip = rest.map(pill).join("") +
     (rest.length ? "" : `<div style="display:flex;align-items:center;font-size:14px;color:#6B7280;padding-left:4px">All printers are on screen.</div>`) +
     (failed >= 3 ? `<div style="display:flex;align-items:center;font-size:14px;color:#FFD58A;padding-left:4px">Dashboard server not answering</div>` : "") +
-    `<div class="clock"><b>${clock(Date.now() / 1000)}</b><span>${n ? `${n} of ${all.length} printing` : "nothing printing"}${demo ? " · demo" : ""}</span></div>`;
+    `<div class="corner"><button class="gear" data-open-settings aria-label="Settings">${ICON.gear}</button>` +
+    `<div class="clock"><b>${clock(Date.now() / 1000)}</b><span>${n ? `${n} of ${all.length} printing` : "nothing printing"}${demo ? " · demo" : ""}</span></div></div>`;
   const html = stage + "\u0000" + strip;
   if (html !== lastHtml) {
     lastHtml = html;
     document.getElementById("stage").innerHTML = stage;
     document.getElementById("strip").innerHTML = strip;
   }
-  // Keep one <img> per camera and move it into the new layout, so a re-render never blanks a frame.
+  // Keep one picture element per camera and move it into the new layout, so a re-render never blanks a frame.
   document.querySelectorAll("[data-cam]").forEach((box) => {
     const id = box.dataset.cam, p = all.find((x) => x.id === id);
-    if (!p.cam || camOk[id] === false) return;
-    if (!camImg[id]) { camImg[id] = new Image(); camImg[id].alt = `${p.name} camera`; }
-    if (camImg[id].parentNode !== box) box.appendChild(camImg[id]);
+    if (!p.cam) return;
+    let el = null;
+    if (wantsLive(p)) {
+      el = startLive(p).el;
+      if (camImg[id]) camImg[id].remove();
+    } else if (camOk[id] !== false) {
+      el = camImg[id] || (camImg[id] = Object.assign(new Image(), { alt: `${p.name} camera` }));
+    }
+    if (el && el.parentNode !== box) box.appendChild(el);
   });
-  syncCams(fwd.filter((p) => p.cam).map((p) => p.id));
+  const shown = fwd.filter((p) => p.cam);
+  syncLive(shown.filter(wantsLive).map((p) => p.id));
+  syncCams(shown.filter((p) => !wantsLive(p)).map((p) => p.id));
 }
+
+// Live video plays only for printers on screen; after a stream fails, snapshots stand in for LIVE_RETRY_MS.
+function wantsLive(p) {
+  return Boolean(p.video) && !(Date.now() - (liveFailedAt[p.id] || 0) < LIVE_RETRY_MS);
+}
+function startLive(p) {
+  if (live[p.id]) return live[p.id];
+  const s = live[p.id] = { el: null, pc: null, started: Date.now() };
+  if (p.video === "mjpeg") {
+    s.el = Object.assign(new Image(), { alt: `${p.name} camera` });
+    s.el.onerror = () => liveFailed(p.id, s);
+    s.el.src = `/live/${p.id}?t=${Date.now()}`;
+  } else {
+    s.el = Object.assign(document.createElement("video"), { autoplay: true, muted: true, playsInline: true });
+    connectWebrtc(p.id, s).catch(() => liveFailed(p.id, s));
+  }
+  return s;
+}
+function stopLive(id) {
+  const s = live[id];
+  if (!s) return;
+  delete live[id];
+  if (s.pc) s.pc.close();
+  s.el.removeAttribute("src");  // ends an MJPEG download
+  s.el.remove();
+}
+function liveFailed(id, s) {
+  if (live[id] !== s) return;
+  liveFailedAt[id] = Date.now();
+  stopLive(id);
+  render();
+}
+// A WebRTC stream can freeze while its connection still reads "connected", so ten seconds without a new frame fails it.
+function checkLive() {
+  for (const [id, s] of Object.entries(live)) {
+    if (!(s.el instanceof HTMLVideoElement)) continue;
+    const frames = s.el.getVideoPlaybackQuality().totalVideoFrames;
+    if (frames !== s.frames) Object.assign(s, { frames, seen: Date.now() });
+    else if (Date.now() - (s.seen || s.started) > 10000) liveFailed(id, s);
+  }
+}
+setInterval(checkLive, 5000);
+function syncLive(ids) {
+  for (const id of Object.keys(live)) if (!ids.includes(id)) stopLive(id);
+}
+// camera-streamer's WebRTC handshake, signaled through the server; no ICE servers keeps it on the local network.
+async function connectWebrtc(id, s) {
+  const post = async (body) => {
+    const r = await fetch(`/webrtc/${id}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  };
+  const offer = await post({ type: "request", iceServers: [], keepAlive: true, timeout_s: 86400 });
+  if (live[id] !== s) return;
+  const pc = s.pc = new RTCPeerConnection({ iceServers: [] });
+  pc.ondatachannel = (e) => { if (e.channel.label === "keepalive") e.channel.onmessage = () => e.channel.send("pong"); };
+  pc.ontrack = (e) => { if (e.streams[0]) s.el.srcObject = e.streams[0]; };
+  pc.onicecandidate = (e) => { if (e.candidate) post({ type: "remote_candidate", id: offer.id, candidates: [e.candidate] }).catch(() => {}); };
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed"].includes(pc.connectionState)) liveFailed(id, s);
+    // A brief "disconnected" often recovers on its own.
+    else if (pc.connectionState === "disconnected") setTimeout(() => { if (pc.connectionState !== "connected") liveFailed(id, s); }, 5000);
+  };
+  pc.addTransceiver("video", { direction: "recvonly" });
+  await pc.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await post({ type: pc.localDescription.type, id: offer.id, sdp: pc.localDescription.sdp });
+}
+
+// Slicer thumbnails often show the whole plate with the parts small in it, so crop each one to its visible pixels.
+document.addEventListener("load", (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.thumb || img.dataset.thumb in croppedThumbs) return;
+  const key = img.dataset.thumb, w = img.naturalWidth, h = img.naturalHeight;
+  const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const px = ctx.getImageData(0, 0, w, h).data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (px[(y * w + x) * 4 + 3] > 16) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  }
+  if (x1 < 0) { croppedThumbs[key] = img.src; return; }
+  const side = Math.max(x1 - x0, y1 - y0) + 1, pad = Math.round(side * 0.08), size = side + 2 * pad;
+  const out = Object.assign(document.createElement("canvas"), { width: size, height: size });
+  out.getContext("2d").drawImage(canvas, x0, y0, x1 - x0 + 1, y1 - y0 + 1,
+    pad + (side - (x1 - x0 + 1)) / 2, pad + (side - (y1 - y0 + 1)) / 2, x1 - x0 + 1, y1 - y0 + 1);
+  croppedThumbs[key] = img.src = out.toDataURL();
+}, true);
 
 // camTimer[id] holds the running refresh loop's token; a loop whose token was replaced or removed stops.
 function syncCams(ids) {
@@ -284,12 +442,13 @@ async function refreshCam(id, token) {
   } catch (e) { ok = false; }
   if (camTimer[id] !== token) return;
   if (camOk[id] !== ok) { camOk[id] = ok; render(); }
-  if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), CAM_MS);
+  if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), snapshotMs);
 }
 
-// ?demo=1, 2 or 3 fakes that many printers printing, and ?demo=paused fakes two with the second one paused.
+// ?demo=1, 2 or 3 fakes that many printers printing, ?demo=paused fakes two with the second one paused, and
+// ?demo=preparing fakes one heating before its first extrusion.
 function applyDemo(printers) {
-  const t = serverNow, paused = demo === "paused", n = paused ? 2 : Number(demo) || 0;
+  const t = serverNow, paused = demo === "paused", preparing = demo === "preparing", n = paused ? 2 : preparing ? 1 : Number(demo) || 0;
   const jobs = [
     { file: "Demo calibration cube", progress: 0.62, left: 4020, layer: 148, layers: 240 },
     { file: "Demo vase", progress: 0.41, left: 1080, layer: 52, layers: 128 },
@@ -300,9 +459,11 @@ function applyDemo(printers) {
     if (i >= n || i >= jobs.length) return p;
     const q = { ...p, ...jobs[i], state: "printing", message: "", since: t - 600, cam: p.cam };
     if (paused && i === 1) Object.assign(q, { state: "paused", message: "Filament runout", since: t - 240 });
+    if (preparing) Object.assign(q, { preparing: true, progress: 0, left: 4380, layer: null, since: t - 150 });
     q.temps = (p.temps || []).map((x) => x.label === "Nozzle" ? { ...x, t: 215, target: 215 } : x.label === "Bed" ? { ...x, t: 60, target: 60 } : x);
     if (p.tools) q.tools = p.tools.map((tool, k) => ({ ...tool, color: colors[k % colors.length], type: "PLA", active: k === (p.tools.length > 1 ? 1 : 0) }));
     q.tool = p.tools && p.tools.length > 1 ? 1 : 0;
+    if (preparing) q.temps = q.temps.map((x) => x.label === "Nozzle" ? { ...x, t: 150 } : x);
     return q;
   });
 }
@@ -312,15 +473,132 @@ async function poll() {
     const r = await fetch("/api/state", { cache: "no-store" });
     const j = await r.json();
     serverNow = j.now; fetchedAt = Date.now(); failed = 0; locale = pickLocale(j.locale);
+    snapshotMs = (j.snapshot_seconds || 2) * 1000;
+    sleepMs = (j.screen_sleep_minutes || 0) * 60000;
+    doneS = (j.done_minutes ?? 15) * 60;
+    stayOnWhilePrinting = j.stay_on_while_printing ?? true;
     data = { printers: demo ? applyDemo(j.printers) : j.printers };
+    const shownThumbs = new Set(data.printers.map((p) => p.thumb));
+    for (const key of Object.keys(croppedThumbs)) if (!shownThumbs.has(key)) delete croppedThumbs[key];
   } catch (e) { failed++; }
-  try { render(); } finally { setTimeout(poll, POLL_MS); }
+  try { render(); holdWake(stayOnWhilePrinting && data && data.printers.some(keepsScreenOn)); } finally { setTimeout(poll, POLL_MS); }
 }
 
+// The kiosk lets the display sleep after screen_sleep_minutes without a touch; unless stay_on_while_printing is off, a
+// wake lock keeps it on while a printer on screen is printing, paused or just finished. A failed print doesn't, since its
+// error can last until the next print, and neither does a printer sent back to the strip.
+function keepsScreenOn(p) {
+  if (!isForward(p)) return false;
+  return p.state === "printing" || p.state === "paused" || (p.state === "complete" && autoForward(p));
+}
+async function holdWake(on) {
+  if (on && !wakeLock && !wakePending && navigator.wakeLock && document.visibilityState === "visible") {
+    wakePending = true;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+      wakeLock = lock;
+    } catch (e) {
+      wakeLock = null;
+    } finally {
+      wakePending = false;
+    }
+  } else if (!on && wakeLock) {
+    const lock = wakeLock;
+    wakeLock = null;
+    lock.release();
+  }
+}
+// The tap that wakes a sleeping display only wakes it, so it can't press the button under the finger.
+function asleep() {
+  return sleepMs > 0 && !wakeLock && Date.now() - lastInput >= sleepMs;
+}
+document.addEventListener("pointerdown", () => {
+  if (asleep()) swallowUntil = Date.now() + 1500;
+  lastInput = Date.now();
+}, true);
+document.addEventListener("pointermove", () => { lastInput = Date.now(); }, true);
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-back],[data-bring]");
-  if (!b) return;
-  if (b.dataset.back) setForward(b.dataset.back, false); else setForward(b.dataset.bring, true);
+  if (Date.now() < swallowUntil) {
+    swallowUntil = 0;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+  }
+}, true);
+// The values each stepper in the settings panel steps through, and how it shows them.
+const STEPS = {
+  screen_sleep_minutes: { label: "Screen sleeps after", values: [0, 1, 2, 5, 10, 15, 30, 60], show: (v) => v ? `${v} min` : "Never" },
+  done_minutes: { label: "Finished prints stay up", values: [0, 5, 10, 15, 30, 60], show: (v) => v ? `${v} min` : "Not at all" },
+  snapshot_seconds: { label: "Still pictures every", values: [1, 2, 5, 10, 30], show: (v) => `${v} s` },
+  fps: { label: "MJPEG frame rate up to", values: [1, 2, 5, 10, 15, 30], show: (v) => `${v} fps` },
+};
+let settingsData = null, settingsError = "";
+function nextStep(values, v, dir) {
+  if (dir > 0) return values.find((x) => x > v);
+  return [...values].reverse().find((x) => x < v);
+}
+function segment(attrs, options, current) {
+  return `<div class="seg">${options.map(([value, text]) => `<button ${attrs} data-value='${JSON.stringify(value)}' class="${value === current ? "on" : ""}" aria-pressed="${value === current}">${value === current ? ICON.check : ""}${text}</button>`).join("")}</div>`;
+}
+function drawSettings() {
+  const el = document.getElementById("settings");
+  if (!settingsData) {
+    el.innerHTML = `<div class="set-head"><b>Settings</b><button class="set-done" data-set-close>Done</button></div>
+      <div class="${settingsError ? "set-error" : "muted"}">${esc(settingsError || "Loading…")}</div>`;
+    return;
+  }
+  const scrolled = el.querySelector(".set-body")?.scrollTop || 0;
+  const s = settingsData.settings;
+  const stepRow = (key) => {
+    const d = STEPS[key], v = s[key];
+    return `<div class="set-row"><span>${d.label}</span><div class="stepper">
+      <button data-step="${key}" data-dir="-1" aria-label="Less" ${nextStep(d.values, v, -1) === undefined ? "disabled" : ""}>−</button>
+      <b>${esc(d.show(v))}</b>
+      <button data-step="${key}" data-dir="1" aria-label="More" ${nextStep(d.values, v, 1) === undefined ? "disabled" : ""}>+</button></div></div>`;
+  };
+  el.innerHTML = `<div class="set-head"><b>Settings</b><button class="set-done" data-set-close>Done</button></div>
+    <div class="set-body">
+      ${settingsError ? `<div class="set-error">${esc(settingsError)}</div>` : ""}
+      <section><h3>Screen</h3>${stepRow("screen_sleep_minutes")}
+        <div class="set-row"><span>Keep the screen on during prints</span>${segment('data-set="stay_on_while_printing"', [[true, "On"], [false, "Off"]], s.stay_on_while_printing)}</div>
+        ${stepRow("done_minutes")}</section>
+      <section><h3>Cameras</h3>${stepRow("snapshot_seconds")}${stepRow("fps")}</section>
+      <section><h3>Time estimates</h3><div class="set-row"><span>Learn how long each printer takes to prepare</span>
+        ${segment('data-set="learn_prep"', [[true, "On"], [false, "Off"]], s.learn_prep)}</div></section>
+      <section><h3>Printers</h3>${settingsData.printers.map((p) => `
+        <div class="set-row"><span>${esc(p.name)} camera</span>${segment(`data-set="video" data-printer="${p.id}"`, [["live", "Live video"], ["snapshot", "Still pictures"]], p.video)}</div>
+        <div class="set-row"><span>${esc(p.name)} slicer preview</span>${segment(`data-set="thumbnail" data-printer="${p.id}"`, [[true, "On"], [false, "Off"]], p.thumbnail)}</div>`).join("")}</section>
+    </div>`;
+  el.querySelector(".set-body").scrollTop = scrolled;
+}
+async function openSettings() {
+  settingsData = null;
+  settingsError = "";
+  document.getElementById("settings").hidden = false;
+  drawSettings();
+  try { settingsData = await (await fetch("/api/settings", { cache: "no-store" })).json(); } catch (e) { settingsError = "The server isn't answering."; settingsData = null; }
+  drawSettings();
+}
+async function saveSetting(key, value, printer) {
+  const body = printer ? { printers: { [printer]: { [key]: value } } } : { settings: { [key]: value } };
+  try {
+    const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (r.ok) { settingsData = j; settingsError = ""; } else settingsError = j.error || "That change wasn't saved.";
+  } catch (e) { settingsError = "The server isn't answering, so that change wasn't saved."; }
+  drawSettings();
+}
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-open-settings],[data-set-close],[data-step],[data-set],[data-back],[data-bring]");
+  if (!t) return;
+  if ("openSettings" in t.dataset) openSettings();
+  else if ("setClose" in t.dataset) document.getElementById("settings").hidden = true;
+  else if (t.dataset.step && settingsData) {
+    const key = t.dataset.step, v = nextStep(STEPS[key].values, settingsData.settings[key], Number(t.dataset.dir));
+    if (v !== undefined) saveSetting(key, v);
+  } else if (t.dataset.set) saveSetting(t.dataset.set, JSON.parse(t.dataset.value), t.dataset.printer);
+  else if (t.dataset.back) setForward(t.dataset.back, false);
+  else setForward(t.dataset.bring, true);
 });
 poll();
 </script>

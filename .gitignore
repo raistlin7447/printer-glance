@@ -1,2 +1,4 @@
 config.toml
 __pycache__/
+printer-glance-state.json
+printer-glance-settings.json
