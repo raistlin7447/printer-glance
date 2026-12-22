@@ -38,13 +38,19 @@ KEEPALIVE_S = 5
 STALE_FRAME_S = 15  # a Snapmaker monitor frame older than this means the camera monitor stopped
 
 SETTINGS = {"bind": "0.0.0.0", "port": 7180, "locale": "", "poll_seconds": 2.0, "offline_poll_seconds": 10.0,
-            "video": "live", "fps": 10.0, "snapshot_seconds": 2.0, "screen_sleep_minutes": 10.0}
-PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive", "video"}
+            "video": "live", "fps": 10.0, "snapshot_seconds": 2.0, "screen_sleep_minutes": 10.0, "stay_on_while_printing": True,
+            "done_minutes": 15.0,
+            "thumbnail": True, "learn_prep": True}
+PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive", "video", "thumbnail"}
+PRINTER_BOOLS = {"thumbnail"}
+# Settings the page's panel may change, everywhere and per printer; a key added here also needs a control in the panel.
+EDITABLE = ("fps", "snapshot_seconds", "screen_sleep_minutes", "stay_on_while_printing", "done_minutes", "learn_prep")
+EDITABLE_PER_PRINTER = ("video", "thumbnail")
 VIDEO_MODES = ("live", "snapshot")
 # Moonraker webcam services mapped to how the page plays them live; a new entry also needs a player in index.html.
 LIVE_SERVICES = {"webrtc-camerastreamer": "webrtc", "mjpegstreamer": "mjpeg"}
 KEEPALIVES = ("", "snapmaker-monitor")
-TYPE_WORDS = {int: "a whole number", float: "a number", str: "text in quotes"}
+TYPE_WORDS = {int: "a whole number", float: "a number", str: "text in quotes", bool: "true or false"}
 
 
 def log(msg):
@@ -55,19 +61,23 @@ def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "printer"
 
 
-def load_config(text):
-    """Parse and check the TOML configuration; raises ValueError with a message for the user."""
+def load_config(text, changes=None):
+    """Parse and check the TOML configuration with the settings panel's `changes` on top; raises ValueError with a
+    message for the user."""
     try:
         raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"config is not valid TOML: {e}") from None
+    apply_changes(raw, changes or {})
     unknown = set(raw) - set(SETTINGS) - {"printer"}
     if unknown:
         raise ValueError(f"unknown setting: {', '.join(sorted(unknown))}")
     cfg = dict(SETTINGS)
     for key, default in SETTINGS.items():
         if key in raw:
-            if not isinstance(raw[key], type(default)) and not (isinstance(default, float) and isinstance(raw[key], int)):
+            value = raw[key]
+            right_type = isinstance(value, type(default)) or (isinstance(default, float) and isinstance(value, int))
+            if not right_type or isinstance(value, bool) != isinstance(default, bool):
                 raise ValueError(f"{key} must be {TYPE_WORDS[type(default)]}")
             cfg[key] = raw[key]
     if not 1 <= cfg["port"] <= 65535:
@@ -78,8 +88,9 @@ def load_config(text):
         raise ValueError("fps must be more than 0 and at most 60")
     if cfg["snapshot_seconds"] < 0.5:
         raise ValueError("snapshot_seconds must be at least 0.5")
-    if cfg["screen_sleep_minutes"] < 0:
-        raise ValueError("screen_sleep_minutes must be 0 or more")
+    for key in ("screen_sleep_minutes", "done_minutes"):
+        if cfg[key] < 0:
+            raise ValueError(f"{key} must be 0 or more")
     printers = raw.get("printer")
     if not isinstance(printers, list) or not printers:
         raise ValueError("add at least one [[printer]] section")
@@ -91,8 +102,9 @@ def load_config(text):
         if unknown:
             raise ValueError(f"printer {n}: unknown setting: {', '.join(sorted(unknown))}")
         for key, value in p.items():
-            if not isinstance(value, str):
-                raise ValueError(f"printer {n}: {key} must be text in quotes")
+            want = bool if key in PRINTER_BOOLS else str
+            if not isinstance(value, want):
+                raise ValueError(f"printer {n}: {key} must be {TYPE_WORDS[want]}")
         if not p.get("name") or not p.get("moonraker"):
             raise ValueError(f"printer {n}: name and moonraker are required")
         moonraker = p["moonraker"].rstrip("/")
@@ -123,8 +135,22 @@ def load_config(text):
             "chamber_sensor": p.get("chamber_sensor", ""),
             "camera_keepalive": p.get("camera_keepalive", ""),
             "video": p.get("video", cfg["video"]),
+            "thumbnail": p.get("thumbnail", cfg["thumbnail"]),
         })
     return cfg
+
+
+def apply_changes(raw, changes):
+    """Lay the settings panel's saved changes over the parsed TOML, matching printers by id."""
+    for key, value in (changes.get("settings") or {}).items():
+        if key in EDITABLE:
+            raw[key] = value
+    per_printer = changes.get("printers") or {}
+    for p in raw.get("printer") if isinstance(raw.get("printer"), list) else []:
+        if isinstance(p, dict) and isinstance(p.get("name", ""), str):
+            for key, value in (per_printer.get(p.get("id") or slug(p.get("name", ""))) or {}).items():
+                if key in EDITABLE_PER_PRINTER:
+                    p[key] = value
 
 
 def find_extruders(objects):
@@ -612,7 +638,8 @@ class Printer:
         if filename != self.prep_for or state not in ("printing", "paused"):
             self.prep_s, self.prep_for = 0.0, filename
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
-                         tool_list(status, self.extruders, spool), self.prep_s, self.prep_times.typical(self.cfg["id"]))
+                         tool_list(status, self.extruders, spool), self.prep_s,
+                         self.prep_times.typical(self.cfg["id"]) if self.settings["learn_prep"] else 0.0)
         ps = status.get("print_stats") or {}
         if view.get("preparing"):
             if self.preparing_file != filename:
@@ -622,7 +649,7 @@ class Printer:
             # The first layer just began. Klipper's total includes pauses, and a print past 10% of its file stopped
             # preparing without reporting a layer, so neither one teaches a preparation time.
             total = ps.get("total_duration") or 0.0
-            if 0 < total < PREP_MAX_S and not self.prep_paused and view["progress"] < 0.1:
+            if self.settings["learn_prep"] and 0 < total < PREP_MAX_S and not self.prep_paused and view["progress"] < 0.1:
                 self.prep_times.add(self.cfg["id"], total)
             self.preparing_file = None
         elif view["state"] == "paused" and self.preparing_file == filename:
@@ -631,7 +658,7 @@ class Printer:
             self.preparing_file = None
         view["last"] = self.history(view["state"])
         view.update(self.camera_fields())
-        view["thumb"] = self.thumb_key() if meta else ""
+        view["thumb"] = self.thumb_key() if meta and self.cfg["thumbnail"] else ""
         if view["state"] == "klippy":
             self.discovered = False
         self.publish(view)
@@ -664,7 +691,66 @@ class Printer:
             return self.cam_bytes
 
 
-def make_handler(printers, settings):
+class SettingsEditor:
+    """The settings panel's changes, kept in a JSON file beside config.toml and applied to the running server."""
+
+    def __init__(self, config_text, path, settings, printers, changes):
+        self.config_text, self.path, self.settings, self.printers = config_text, path, settings, printers
+        self.changes, self.lock = changes, threading.Lock()
+
+    @staticmethod
+    def read(path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            log(f"ignoring {path}: {e}")
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def current(self):
+        return {"settings": {key: self.settings[key] for key in EDITABLE},
+                "printers": [{"id": p.cfg["id"], "name": p.cfg["name"], **{key: p.cfg[key] for key in EDITABLE_PER_PRINTER}}
+                             for p in self.printers]}
+
+    def change(self, body):
+        """Apply a change from the panel and save it; raises ValueError saying why a change can't be made."""
+        if not isinstance(body, dict) or not all(isinstance(body.get(k) or {}, dict) for k in ("settings", "printers")):
+            raise ValueError("expected {\"settings\": {...}, \"printers\": {id: {...}}}")
+        with self.lock:
+            merged = {"settings": dict(self.changes.get("settings") or {}),
+                      "printers": {pid: dict(v) for pid, v in (self.changes.get("printers") or {}).items()}}
+            for key, value in (body.get("settings") or {}).items():
+                if key not in EDITABLE:
+                    raise ValueError(f"{key} can't be changed here")
+                merged["settings"][key] = value
+            ids = {p.cfg["id"] for p in self.printers}
+            for pid, values in (body.get("printers") or {}).items():
+                if pid not in ids or not isinstance(values, dict):
+                    raise ValueError(f"no printer {pid!r}")
+                for key, value in values.items():
+                    if key not in EDITABLE_PER_PRINTER:
+                        raise ValueError(f"{key} can't be changed here")
+                    merged["printers"].setdefault(pid, {})[key] = value
+            cfg = load_config(self.config_text, merged)
+            for key in EDITABLE:
+                self.settings[key] = cfg[key]
+            new = {c["id"]: c for c in cfg["printers"]}
+            for p in self.printers:
+                for key in EDITABLE_PER_PRINTER:
+                    p.cfg[key] = new[p.cfg["id"]][key]
+            self.changes = merged
+            try:
+                tmp = self.path.with_name(self.path.name + ".tmp")
+                tmp.write_text(json.dumps(merged, indent=1), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except OSError as e:
+                log(f"could not save {self.path}: {e}")
+        return self.current()
+
+
+def make_handler(printers, settings, editor=None):
     by_id = {p.cfg["id"]: p for p in printers}
     page = HERE / "static" / "index.html"
 
@@ -674,9 +760,12 @@ def make_handler(printers, settings):
             try:
                 if path in ("/", "/index.html"):
                     self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
+                elif path == "/api/settings" and editor:
+                    self.reply(200, json.dumps(editor.current()).encode(), "application/json")
                 elif path == "/api/state":
                     body = {"now": time.time(), "locale": settings["locale"], "snapshot_seconds": settings["snapshot_seconds"],
-                            "screen_sleep_minutes": settings["screen_sleep_minutes"],
+                            "screen_sleep_minutes": settings["screen_sleep_minutes"], "done_minutes": settings["done_minutes"],
+                            "stay_on_while_printing": settings["stay_on_while_printing"],
                             "printers": [p.snapshot() for p in printers]}
                     self.reply(200, json.dumps(body).encode(), "application/json")
                 elif path.startswith("/cam/") and path[5:] in by_id:
@@ -706,8 +795,27 @@ def make_handler(printers, settings):
                 pass  # the browser closed the connection mid-reply
 
         def do_POST(self):
-            """Pass the page's WebRTC signaling to camera-streamer, which answers no cross-origin requests."""
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/settings" and editor:
+                self.change_settings()
+            else:
+                self.signal_webrtc(path)
+
+        def change_settings(self):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                # Only JSON is accepted, so another site's page can't send a change without a CORS preflight.
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 65536:
+                    raise ValueError("bad request")
+                body = json.loads(self.rfile.read(length))
+                self.reply(200, json.dumps(editor.change(body)).encode(), "application/json")
+            except ValueError as e:
+                self.reply(400, json.dumps({"error": str(e)}).encode(), "application/json")
+            except ConnectionError:
+                pass
+
+        def signal_webrtc(self, path):
+            """Pass the page's WebRTC signaling to camera-streamer, which answers no cross-origin requests."""
             p = by_id.get(path[8:]) if path.startswith("/webrtc/") else None
             url = p.live("webrtc") if p else ""
             try:
@@ -802,8 +910,17 @@ def main():
     parser.add_argument("--config", default=str(HERE / "config.toml"), help="path to config.toml")
     parser.add_argument("--check", action="store_true", help="test the config against the printers and exit")
     args = parser.parse_args()
+    changes_path = Path(args.config).resolve().with_name("printer-glance-settings.json")
+    changes = SettingsEditor.read(changes_path)
     try:
-        settings = load_config(Path(args.config).read_text(encoding="utf-8"))
+        config_text = Path(args.config).read_text(encoding="utf-8")
+        try:
+            settings = load_config(config_text, changes)
+        except ValueError as e:
+            if not changes:
+                raise
+            log(f"ignoring {changes_path.name}: {e}")
+            changes, settings = {}, load_config(config_text)
     except (OSError, ValueError) as e:
         raise SystemExit(f"{args.config}: {e}")
     prep_times = PrepTimes(Path(args.config).resolve().with_name("printer-glance-state.json"))
@@ -813,7 +930,8 @@ def main():
     for p in printers:
         threading.Thread(target=p.run, daemon=True, name=p.cfg["id"]).start()
     try:
-        httpd = ThreadingHTTPServer((settings["bind"], settings["port"]), make_handler(printers, settings))
+        editor = SettingsEditor(config_text, changes_path, settings, printers, changes)
+        httpd = ThreadingHTTPServer((settings["bind"], settings["port"]), make_handler(printers, settings, editor))
     except OSError as e:
         raise SystemExit(f"cannot listen on {settings['bind'] or '*'}:{settings['port']}: {e.strerror or e}")
     log(f"Serving on {settings['bind'] or '*'}:{settings['port']}")

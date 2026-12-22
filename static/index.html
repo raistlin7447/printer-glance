@@ -56,19 +56,41 @@ h2{margin:0}
 #strip{height:64px;flex:none;display:flex;gap:10px;align-items:stretch}
 .pill{flex:0 1 300px;min-width:0;display:flex;align-items:center;gap:10px;background:#171B22;border:1px solid #262C36;border-radius:12px;padding:0 12px;text-align:left}
 .badge{min-width:40px;height:36px;padding:0 6px;flex:none;border-radius:9px;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
-.clock{margin-left:auto;display:flex;flex-direction:column;align-items:flex-end;justify-content:center;flex:none}
+.corner{margin-left:auto;display:flex;align-items:center;gap:12px;flex:none}
+.clock{display:flex;flex-direction:column;align-items:flex-end;justify-content:center}
 .clock b{font-size:26px}.clock span{font-size:12px;color:#9AA3AF}
-#err{display:none;align-items:center;font-size:14px;color:#FFD58A}
+.gear{width:48px;height:48px;border-radius:12px;background:#171B22;border:1px solid #262C36;display:inline-flex;align-items:center;justify-content:center}
+/* settings panel */
+#settings{position:fixed;inset:0;z-index:20;background:#0E1116;display:flex;flex-direction:column;padding:12px 16px;gap:10px}
+#settings[hidden]{display:none}
+.set-head{display:flex;align-items:center;justify-content:space-between}
+.set-head b{font-size:24px}
+.set-done{height:48px;padding:0 22px;border-radius:12px;background:#12304F;color:#A9D3FF;border:1px solid #2B5C8C;font-size:17px;font-weight:700}
+.set-body{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:14px;padding-bottom:12px}
+.set-body h3{margin:0 0 6px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#9AA3AF}
+.set-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:56px;padding:4px 14px;background:#171B22;border:1px solid #262C36;border-radius:12px;margin-bottom:6px}
+.set-row>span{font-size:16px}
+.stepper{display:flex;align-items:center;gap:8px}
+.stepper b{min-width:96px;text-align:center;font-size:18px}
+.stepper button,.seg button{height:44px;border-radius:10px;background:#20262F;border:1px solid #2E3541;font-size:16px}
+.stepper button{width:52px;font-size:24px;line-height:1}
+.stepper button:disabled{opacity:.35}
+.seg{display:flex;gap:6px}
+.seg button{padding:0 14px;color:#C7CDD6;display:inline-flex;align-items:center;gap:6px}
+.seg button.on{background:#12304F;color:#E6E9EE;border-color:#5AA9FF;font-weight:700}
+.set-error{color:#FFD58A;font-size:15px}
 </style>
 </head>
 <body>
 <div id="app">
   <div id="stage"></div>
   <div id="strip"></div>
+  <div id="settings" hidden></div>
 </div>
 <script>
 "use strict";
-const POLL_MS = 2000, DONE_FORWARD_S = 15 * 60, LIVE_RETRY_MS = 15000;
+const POLL_MS = 2000, LIVE_RETRY_MS = 15000;
+let doneS = 15 * 60, stayOnWhilePrinting = true;
 const demo = new URLSearchParams(location.search).get("demo");
 const ICON = {
   play: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>',
@@ -79,6 +101,7 @@ const ICON = {
   moon: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M8.5 1.5A4.8 4.8 0 1 0 10.5 8 4 4 0 0 1 8.5 1.5z" fill="currentColor"/></svg>',
   power: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
   down: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#C7CDD6" stroke-width="2"><path d="M12 4v11"/><path d="m7 10 5 5 5-5"/><path d="M4 20h16"/></svg>',
+  gear: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#C7CDD6" stroke-width="1.6" stroke-linejoin="round"><path d="M19.18 10.22L22.07 10.40L22.07 13.60L19.18 13.78A7.4 7.4 0 0 1 18.34 15.82L18.34 15.82L20.25 18.00L18.00 20.25L15.82 18.34A7.4 7.4 0 0 1 13.78 19.18L13.78 19.18L13.60 22.07L10.40 22.07L10.22 19.18A7.4 7.4 0 0 1 8.18 18.34L8.18 18.34L6.00 20.25L3.75 18.00L5.66 15.82A7.4 7.4 0 0 1 4.82 13.78L4.82 13.78L1.93 13.60L1.93 10.40L4.82 10.22A7.4 7.4 0 0 1 5.66 8.18L5.66 8.18L3.75 6.00L6.00 3.75L8.18 5.66A7.4 7.4 0 0 1 10.22 4.82L10.22 4.82L10.40 1.93L13.60 1.93L13.78 4.82A7.4 7.4 0 0 1 15.82 5.66L15.82 5.66L18.00 3.75L20.25 6.00L18.34 8.18A7.4 7.4 0 0 1 19.18 10.22Z"/><circle cx="12" cy="12" r="3.2"/></svg>',
   up: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#6B7280" stroke-width="2"><path d="M12 20V9"/><path d="m7 14 5-5 5 5"/><path d="M4 4h16"/></svg>',
 };
 
@@ -116,10 +139,10 @@ function kind(p) {
   }
 }
 
-// Printing, paused and failed printers come forward on their own, and a completed print stays forward for DONE_FORWARD_S.
+// Printing, paused and failed printers come forward on their own, and a completed print stays forward for done_minutes.
 function autoForward(p) {
   if (["printing", "paused", "error"].includes(p.state)) return true;
-  if (p.state === "complete" && p.last && p.last.end) return now() - p.last.end < DONE_FORWARD_S;
+  if (p.state === "complete" && p.last && p.last.end) return now() - p.last.end < doneS;
   return false;
 }
 // A tap overrides the automatic choice until that choice changes (a print starts or ends).
@@ -285,7 +308,8 @@ function render() {
   const strip = rest.map(pill).join("") +
     (rest.length ? "" : `<div style="display:flex;align-items:center;font-size:14px;color:#6B7280;padding-left:4px">All printers are on screen.</div>`) +
     (failed >= 3 ? `<div style="display:flex;align-items:center;font-size:14px;color:#FFD58A;padding-left:4px">Dashboard server not answering</div>` : "") +
-    `<div class="clock"><b>${clock(Date.now() / 1000)}</b><span>${n ? `${n} of ${all.length} printing` : "nothing printing"}${demo ? " · demo" : ""}</span></div>`;
+    `<div class="corner"><button class="gear" data-open-settings aria-label="Settings">${ICON.gear}</button>` +
+    `<div class="clock"><b>${clock(Date.now() / 1000)}</b><span>${n ? `${n} of ${all.length} printing` : "nothing printing"}${demo ? " · demo" : ""}</span></div></div>`;
   const html = stage + "\u0000" + strip;
   if (html !== lastHtml) {
     lastHtml = html;
@@ -450,15 +474,17 @@ async function poll() {
     serverNow = j.now; fetchedAt = Date.now(); failed = 0; locale = pickLocale(j.locale);
     snapshotMs = (j.snapshot_seconds || 2) * 1000;
     sleepMs = (j.screen_sleep_minutes || 0) * 60000;
+    doneS = (j.done_minutes ?? 15) * 60;
+    stayOnWhilePrinting = j.stay_on_while_printing ?? true;
     data = { printers: demo ? applyDemo(j.printers) : j.printers };
     const shownThumbs = new Set(data.printers.map((p) => p.thumb));
     for (const key of Object.keys(croppedThumbs)) if (!shownThumbs.has(key)) delete croppedThumbs[key];
   } catch (e) { failed++; }
-  try { render(); holdWake(data && data.printers.some(autoForward)); } finally { setTimeout(poll, POLL_MS); }
+  try { render(); holdWake(stayOnWhilePrinting && data && data.printers.some(autoForward)); } finally { setTimeout(poll, POLL_MS); }
 }
 
-// The kiosk lets the display sleep after screen_sleep_minutes without a touch; a wake lock keeps it on while any printer
-// is printing, paused, failed or just finished.
+// The kiosk lets the display sleep after screen_sleep_minutes without a touch; unless stay_on_while_printing is off, a
+// wake lock keeps it on while any printer is printing, paused, failed or just finished.
 async function holdWake(on) {
   if (on && !wakeLock && !wakePending && navigator.wakeLock && document.visibilityState === "visible") {
     wakePending = true;
@@ -493,10 +519,80 @@ document.addEventListener("click", (e) => {
     e.preventDefault();
   }
 }, true);
+// The values each stepper in the settings panel steps through, and how it shows them.
+const STEPS = {
+  screen_sleep_minutes: { label: "Screen sleeps after", values: [0, 1, 2, 5, 10, 15, 30, 60], show: (v) => v ? `${v} min` : "Never" },
+  done_minutes: { label: "Finished prints stay up", values: [0, 5, 10, 15, 30, 60], show: (v) => v ? `${v} min` : "Not at all" },
+  snapshot_seconds: { label: "Still pictures every", values: [1, 2, 5, 10, 30], show: (v) => `${v} s` },
+  fps: { label: "MJPEG frame rate up to", values: [1, 2, 5, 10, 15, 30], show: (v) => `${v} fps` },
+};
+let settingsData = null, settingsError = "";
+function nextStep(values, v, dir) {
+  if (dir > 0) return values.find((x) => x > v);
+  return [...values].reverse().find((x) => x < v);
+}
+function segment(attrs, options, current) {
+  return `<div class="seg">${options.map(([value, text]) => `<button ${attrs} data-value='${JSON.stringify(value)}' class="${value === current ? "on" : ""}" aria-pressed="${value === current}">${value === current ? ICON.check : ""}${text}</button>`).join("")}</div>`;
+}
+function drawSettings() {
+  const el = document.getElementById("settings");
+  if (!settingsData) {
+    el.innerHTML = `<div class="set-head"><b>Settings</b><button class="set-done" data-set-close>Done</button></div>
+      <div class="${settingsError ? "set-error" : "muted"}">${esc(settingsError || "Loading…")}</div>`;
+    return;
+  }
+  const scrolled = el.querySelector(".set-body")?.scrollTop || 0;
+  const s = settingsData.settings;
+  const stepRow = (key) => {
+    const d = STEPS[key], v = s[key];
+    return `<div class="set-row"><span>${d.label}</span><div class="stepper">
+      <button data-step="${key}" data-dir="-1" aria-label="Less" ${nextStep(d.values, v, -1) === undefined ? "disabled" : ""}>−</button>
+      <b>${esc(d.show(v))}</b>
+      <button data-step="${key}" data-dir="1" aria-label="More" ${nextStep(d.values, v, 1) === undefined ? "disabled" : ""}>+</button></div></div>`;
+  };
+  el.innerHTML = `<div class="set-head"><b>Settings</b><button class="set-done" data-set-close>Done</button></div>
+    <div class="set-body">
+      ${settingsError ? `<div class="set-error">${esc(settingsError)}</div>` : ""}
+      <section><h3>Screen</h3>${stepRow("screen_sleep_minutes")}
+        <div class="set-row"><span>Keep the screen on during prints</span>${segment('data-set="stay_on_while_printing"', [[true, "On"], [false, "Off"]], s.stay_on_while_printing)}</div>
+        ${stepRow("done_minutes")}</section>
+      <section><h3>Cameras</h3>${stepRow("snapshot_seconds")}${stepRow("fps")}</section>
+      <section><h3>Time estimates</h3><div class="set-row"><span>Learn how long each printer takes to prepare</span>
+        ${segment('data-set="learn_prep"', [[true, "On"], [false, "Off"]], s.learn_prep)}</div></section>
+      <section><h3>Printers</h3>${settingsData.printers.map((p) => `
+        <div class="set-row"><span>${esc(p.name)} camera</span>${segment(`data-set="video" data-printer="${p.id}"`, [["live", "Live video"], ["snapshot", "Still pictures"]], p.video)}</div>
+        <div class="set-row"><span>${esc(p.name)} slicer preview</span>${segment(`data-set="thumbnail" data-printer="${p.id}"`, [[true, "On"], [false, "Off"]], p.thumbnail)}</div>`).join("")}</section>
+    </div>`;
+  el.querySelector(".set-body").scrollTop = scrolled;
+}
+async function openSettings() {
+  settingsData = null;
+  settingsError = "";
+  document.getElementById("settings").hidden = false;
+  drawSettings();
+  try { settingsData = await (await fetch("/api/settings", { cache: "no-store" })).json(); } catch (e) { settingsError = "The server isn't answering."; settingsData = null; }
+  drawSettings();
+}
+async function saveSetting(key, value, printer) {
+  const body = printer ? { printers: { [printer]: { [key]: value } } } : { settings: { [key]: value } };
+  try {
+    const r = await fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (r.ok) { settingsData = j; settingsError = ""; } else settingsError = j.error || "That change wasn't saved.";
+  } catch (e) { settingsError = "The server isn't answering, so that change wasn't saved."; }
+  drawSettings();
+}
 document.addEventListener("click", (e) => {
-  const b = e.target.closest("[data-back],[data-bring]");
-  if (!b) return;
-  if (b.dataset.back) setForward(b.dataset.back, false); else setForward(b.dataset.bring, true);
+  const t = e.target.closest("[data-open-settings],[data-set-close],[data-step],[data-set],[data-back],[data-bring]");
+  if (!t) return;
+  if ("openSettings" in t.dataset) openSettings();
+  else if ("setClose" in t.dataset) document.getElementById("settings").hidden = true;
+  else if (t.dataset.step && settingsData) {
+    const key = t.dataset.step, v = nextStep(STEPS[key].values, settingsData.settings[key], Number(t.dataset.dir));
+    if (v !== undefined) saveSetting(key, v);
+  } else if (t.dataset.set) saveSetting(t.dataset.set, JSON.parse(t.dataset.value), t.dataset.printer);
+  else if (t.dataset.back) setForward(t.dataset.back, false);
+  else setForward(t.dataset.bring, true);
 });
 poll();
 </script>

@@ -63,7 +63,7 @@ sudo systemctl enable --now printer-glance
 
 ### Show it on an attached screen
 
-`deploy/printer-glance-kiosk.service` starts X with Chromium in kiosk mode. It replaces KlipperScreen while it runs. When no printer needs watching, the display sleeps after `screen_sleep_minutes` without a touch. A tap wakes it without pressing anything on the page, and a print starting turns it back on.
+`deploy/printer-glance-kiosk.service` starts X with Chromium in kiosk mode. It replaces KlipperScreen while it runs. When no printer needs watching, the display sleeps after `screen_sleep_minutes` without a touch. A tap wakes it without pressing anything on the page, and a print starting turns it back on. Set `stay_on_while_printing = false` to let it sleep during prints too.
 
 ```sh
 sudo cp deploy/printer-glance-kiosk.service /etc/systemd/system/
@@ -76,6 +76,17 @@ To switch back, run `sudo systemctl disable --now printer-glance-kiosk`, then `s
 ## Configuration
 
 See `config.example.toml`. Each printer needs a `name` and a `moonraker` address. Everything else is optional: an `id`, the camera URL, the chamber sensor, and `camera_keepalive = "snapmaker-monitor"`. Stock Snapmaker firmware stops writing camera frames a few minutes after the camera is opened; the keepalive option keeps them coming.
+
+## Settings on the screen
+
+The gear button next to the clock opens a settings panel with large touch controls. It covers:
+- how long until the screen sleeps, and whether it stays on during prints;
+- how long a finished print stays up;
+- how often still pictures refresh, and the MJPEG frame-rate cap;
+- whether to learn preparation times;
+- each printer's camera (live video or still pictures) and slicer preview.
+
+Changes apply at once and are saved in `printer-glance-settings.json` next to `config.toml`, where they win over the file's values. Printers, addresses and everything else stay in `config.toml`. Anyone who can open the page can change these settings.
 
 ## Live video
 

@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import tempfile
 import threading
@@ -123,6 +124,72 @@ class ThumbnailKey(unittest.TestCase):
         self.assertEqual(p.thumbnail(p.thumb_key()), (b"png", "image/png"))
         with self.assertRaises(FileNotFoundError):
             p.thumbnail("0123456789")
+
+
+class Settings(unittest.TestCase):
+    TOML = '[[printer]]\nname = "A"\nmoonraker = "a"\n[[printer]]\nname = "B"\nmoonraker = "b"\nthumbnail = false\n'
+
+    def editor(self, d):
+        cfg = server.load_config(self.TOML)
+        printers = [server.Printer(c, cfg) for c in cfg["printers"]]
+        return server.SettingsEditor(self.TOML, Path(d) / "changes.json", cfg, printers, {}), cfg, printers
+
+    def test_new_settings_have_defaults_and_types(self):
+        cfg = server.load_config(self.TOML)
+        self.assertEqual((cfg["done_minutes"], cfg["thumbnail"], cfg["learn_prep"], cfg["stay_on_while_printing"]),
+                         (15.0, True, True, True))
+        self.assertEqual([p["thumbnail"] for p in cfg["printers"]], [True, False])
+        for text, expected in {'thumbnail = 1\n' + self.TOML: "thumbnail must be true or false",
+                               'port = true\n' + self.TOML: "port must be a whole number",
+                               'done_minutes = -1\n' + self.TOML: "done_minutes must be 0 or more"}.items():
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                server.load_config(text)
+
+    def test_a_change_applies_at_once_and_is_saved(self):
+        with tempfile.TemporaryDirectory() as d:
+            editor, cfg, printers = self.editor(d)
+            result = editor.change({"settings": {"fps": 5, "learn_prep": False}, "printers": {"a": {"video": "snapshot"}}})
+            self.assertEqual((cfg["fps"], cfg["learn_prep"], printers[0].cfg["video"]), (5, False, "snapshot"))
+            self.assertEqual(result["settings"]["fps"], 5)
+            saved = json.loads((Path(d) / "changes.json").read_text(encoding="utf-8"))
+            again = server.load_config(self.TOML, saved)
+            self.assertEqual((again["fps"], again["printers"][0]["video"], again["printers"][1]["video"]), (5, "snapshot", "live"))
+
+    def test_bad_changes_are_refused_and_change_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            editor, cfg, printers = self.editor(d)
+            for body, expected in [({"settings": {"fps": 0}}, "fps must be"),
+                                   ({"settings": {"port": 80}}, "port can't be changed here"),
+                                   ({"printers": {"zz": {"video": "live"}}}, "no printer 'zz'"),
+                                   ({"printers": {"a": {"moonraker": "x"}}}, "moonraker can't be changed here"),
+                                   ({"printers": {"a": {"thumbnail": "no"}}}, "thumbnail must be true or false"),
+                                   ([], "expected")]:
+                with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                    editor.change(body)
+            self.assertEqual(cfg["fps"], 10.0)
+            self.assertFalse((Path(d) / "changes.json").exists())
+
+
+class SettingsApi(unittest.TestCase):
+    def test_only_json_posts_change_settings(self):
+        toml = '[[printer]]\nname = "A"\nmoonraker = "a"\ncamera = ""\n'
+        cfg = server.load_config(toml)
+        printers = [server.Printer(c, cfg) for c in cfg["printers"]]
+        with tempfile.TemporaryDirectory() as d:
+            editor = server.SettingsEditor(toml, Path(d) / "c.json", cfg, printers, {})
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(printers, cfg, editor))
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            self.addCleanup(httpd.shutdown)
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/api/settings"
+            body = json.dumps({"settings": {"fps": 5}}).encode()
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(urllib.request.Request(url, data=body, headers={"Content-Type": "text/plain"}), timeout=5)
+            self.assertEqual(caught.exception.code, 400)
+            self.assertEqual(cfg["fps"], 10.0)
+            with urllib.request.urlopen(urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=5) as r:
+                self.assertEqual(json.load(r)["settings"]["fps"], 5)
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual(json.load(r)["printers"][0]["id"], "a")
 
 
 class PrepLearning(unittest.TestCase):

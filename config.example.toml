@@ -27,6 +27,24 @@ snapshot_seconds = 2
 # failed or just finished; 0 keeps it on. A tap wakes it without pressing anything on the page.
 screen_sleep_minutes = 10
 
+# Keep the display on while a printer is printing, paused, failed or just finished, and wake it when a print starts.
+# Off lets it sleep during prints too.
+stay_on_while_printing = true
+
+# Minutes a finished print stays on screen before it goes back to the strip; 0 sends it straight there.
+done_minutes = 15
+
+# Show the slicer's preview of the print in the corner of the camera. A printer can set its own thumbnail to override this.
+thumbnail = true
+
+# Learn how long each printer takes from starting a print to its first layer, from its last five prints, and use it to
+# estimate time left while a print is preparing. The times are kept in printer-glance-state.json next to this file.
+learn_prep = true
+
+# The gear button next to the clock changes fps, snapshot_seconds, screen_sleep_minutes, stay_on_while_printing,
+# done_minutes, learn_prep and each printer's video and thumbnail. Those changes are saved in
+# printer-glance-settings.json next to this file and win over the values here; delete that file to go back to this one.
+
 # One [[printer]] section per printer, in the order they appear on screen.
 [[printer]]
 name = "Voron 2.4"
@@ -47,6 +65,7 @@ camera_keepalive = "snapmaker-monitor"
 #                                 snapshot URL; when left out, the first enabled webcam in Moonraker is used,
 #                                 and "" turns the camera off
 #   video = "snapshot"            this printer's camera shows still pictures, whatever the video setting above says
+#   thumbnail = false             no slicer preview for this printer
 #   chamber_sensor = "temperature_sensor chamber"
 #                                 Klipper object to show as the chamber temperature; when left out, the first
 #                                 heater_generic, temperature_fan or temperature_sensor with "chamber" or
