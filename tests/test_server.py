@@ -328,6 +328,12 @@ class Formatting(unittest.TestCase):
         # halfway between the slicer's 1200 s left and the measured 1800 s left
         self.assertAlmostEqual(server.time_left(0.5, 1800, 3000), 1500)
 
+    def test_time_left_from_m73_counts_from_the_first_layer(self):
+        # M73 said 4% at the first layer and says 52% now, 600 s later: half of the printing is done
+        left = server.time_left(0.52, 600, 1000, start=0.04, timed=True)
+        self.assertAlmostEqual(left, 480 * 0.5 + 600 * 0.5)
+        self.assertAlmostEqual(server.time_left(0.04, 0, 1000, start=0.04, timed=True), 960)
+
 
 class Tools(unittest.TestCase):
     def test_hex_color_accepts_only_plain_hex(self):
@@ -406,6 +412,15 @@ class View(unittest.TestCase):
         v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 3600}, None, typical_prep=300.0)
         self.assertAlmostEqual(v["left"], 3600)
         self.assertIsNone(server.make_view(PRINTER, st, ["extruder"], "", {}, None, typical_prep=300.0)["left"])
+
+    def test_m73_progress_is_told_apart_from_the_file_position(self):
+        st = self.status(print_duration=600.0)
+        st["display_status"]["progress"], st["virtual_sdcard"] = 0.52, {"progress": 0.4}  # M73 P52
+        v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 1000}, None, prep_s=0.0, prep_progress=0.04)
+        self.assertAlmostEqual(v["left"], 480 * 0.5 + 600 * 0.5)
+        st["virtual_sdcard"] = {"progress": 0.52}  # no M73: Klipper shows the file position
+        v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 1000}, None, prep_s=0.0, prep_progress=0.04)
+        self.assertAlmostEqual(v["left"], 400 * 0.5 + 600 * 0.5)
 
     def test_time_left_leaves_out_the_preparation(self):
         st = self.status(print_duration=900.0)  # 25% done, of which 300 s were before the first layer

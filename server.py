@@ -247,12 +247,17 @@ def pretty_file(path):
     return f"{name} (plate {plate})" if plate else name
 
 
-def time_left(progress, duration, estimate):
-    """Seconds left, blending the slicer's estimate with the measured rate in proportion to progress."""
-    slicer = max(0.0, estimate - duration) if estimate else None
-    measured = duration / progress - duration if progress > 0.01 and duration > 0 else None
+def time_left(progress, duration, estimate, start=0.0, timed=False):
+    """Seconds left, blending the slicer's estimate with the measured rate as the print goes on.
+
+    `duration` and the share of the print done both count from the first layer, which began at progress `start`.
+    `timed` means progress is the slicer's M73 percentage of its time estimate, so the slicer's own remaining time is
+    estimate x (1 - progress); otherwise progress is Klipper's position in the file."""
+    done = (progress - start) / (1 - start) if progress > start and start < 1 else 0.0
+    slicer = (estimate * (1 - progress) if timed else max(0.0, estimate - duration)) if estimate else None
+    measured = duration / done - duration if done > 0.01 and duration > 0 else None
     if slicer is not None and measured is not None:
-        return slicer * (1 - progress) + measured * progress
+        return slicer * (1 - done) + measured * done
     return slicer if slicer is not None else measured
 
 
@@ -295,9 +300,9 @@ def tool_list(status, extruders, spool):
     return None
 
 
-def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0, typical_prep=0.0):
-    """What the page shows for one printer. `prep_s` is the print time Klipper counted before the first layer, and
-    `typical_prep` how long this printer usually takes from starting a print to its first layer."""
+def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0, typical_prep=0.0, prep_progress=0.0):
+    """What the page shows for one printer. `prep_s` and `prep_progress` are Klipper's print time and progress when the
+    first layer began, and `typical_prep` how long this printer usually takes from starting a print to its first layer."""
     ps = status.get("print_stats") or {}
     state = ps.get("state") or "standby"
     message = ps.get("message") or (status.get("display_status") or {}).get("message") or ""
@@ -307,8 +312,11 @@ def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0, typical_
     active_job = state in ("printing", "paused")
     duration = ps.get("print_duration") or 0.0
     info = ps.get("info") or {}
-    progress = ((status.get("display_status") or {}).get("progress")
-                or (status.get("virtual_sdcard") or {}).get("progress") or 0.0)
+    shown = (status.get("display_status") or {}).get("progress")
+    file_progress = (status.get("virtual_sdcard") or {}).get("progress")
+    progress = shown or file_progress or 0.0
+    # Klipper shows the file position unless the G-code sends M73, so a differing value is the slicer's time percentage.
+    timed = shown is not None and file_progress is not None and abs(shown - file_progress) > 1e-6
     # Klipper's print timer starts at the first extrusion, which some start sequences make well before the first
     # layer, so a file that reports layers prepares until its first one begins; past 10% of the file it can't be.
     no_layer_yet = bool(info.get("total_layer")) and not info.get("current_layer") and progress < 0.1
@@ -329,7 +337,8 @@ def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0, typical_
         "id": cfg["id"], "name": cfg["name"], "state": state, "message": message,
         "file": pretty_file(ps.get("filename")), "progress": progress,
         "left": prep_left(meta.get("estimated_time"), ps.get("total_duration") or 0.0, typical_prep) if preparing
-        else time_left(progress, max(0.0, duration - prep_s), meta.get("estimated_time")) if active_job else None,
+        else time_left(progress, max(0.0, duration - prep_s), meta.get("estimated_time"), prep_progress, timed)
+        if active_job else None,
         "preparing": preparing,
         "layer": info.get("current_layer"), "layers": info.get("total_layer") or meta.get("layer_count"),
         "tool": active, "multi": len(extruders) > 1, "temps": temps, "tools": tools,
@@ -479,7 +488,7 @@ class Printer:
         self.cam_lock = threading.Lock()
         self.cam_bytes, self.cam_at = None, 0.0
         self.thumb_url, self.thumb_id, self.thumb_bytes, self.meta_retry_at = "", "", None, 0.0
-        self.prep_s, self.prep_for, self.preparing_file, self.prep_paused = 0.0, None, None, False
+        self.prep_s, self.prep_progress, self.prep_for, self.preparing_file, self.prep_paused = 0.0, 0.0, None, None, False
         self.prep_times = prep_times or PrepTimes()
 
     def snapshot(self):
@@ -651,15 +660,15 @@ class Printer:
         meta = self.metadata(filename, new_print) if state in ("printing", "paused", "complete", "cancelled", "error") else {}
         spool = self.active_spool() if len(self.extruders) == 1 else None
         if filename != self.prep_for or state not in ("printing", "paused"):
-            self.prep_s, self.prep_for = 0.0, filename
+            self.prep_s, self.prep_progress, self.prep_for = 0.0, 0.0, filename
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
                          tool_list(status, self.extruders, spool), self.prep_s,
-                         self.prep_times.typical(self.cfg["id"]) if self.settings["learn_prep"] else 0.0)
+                         self.prep_times.typical(self.cfg["id"]) if self.settings["learn_prep"] else 0.0, self.prep_progress)
         ps = status.get("print_stats") or {}
         if view.get("preparing"):
             if self.preparing_file != filename:
                 self.preparing_file, self.prep_paused = filename, False
-            self.prep_s = ps.get("print_duration") or 0.0
+            self.prep_s, self.prep_progress = ps.get("print_duration") or 0.0, view["progress"]
         elif view["state"] == "printing" and self.preparing_file == filename:
             # The first layer just began. Klipper's total includes pauses, and a print past 10% of its file stopped
             # preparing without reporting a layer, so neither one teaches a preparation time.
