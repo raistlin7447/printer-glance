@@ -103,7 +103,7 @@ Each open page is one more WebRTC viewer of the camera, and Fluidd or Mainsail c
 
 ## Trying layouts
 
-Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion.
+Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion, and `?demo=done` fakes one that just finished. Demo prints show a sample slicer preview.
 
 ## Security
 

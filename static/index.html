@@ -445,10 +445,16 @@ async function refreshCam(id, token) {
   if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), snapshotMs);
 }
 
-// ?demo=1, 2 or 3 fakes that many printers printing, ?demo=paused fakes two with the second one paused, and
-// ?demo=preparing fakes one heating before its first extrusion.
+// ?demo=1, 2 or 3 fakes that many printers printing, ?demo=paused fakes two with the second one paused,
+// ?demo=preparing fakes one heating before its first extrusion, and ?demo=done fakes one that just finished.
+const DEMO_PREVIEWS = [
+  '<polygon points="50,18 80,33 50,48 20,33" fill="#6FA3DB"/><polygon points="20,33 50,48 50,82 20,67" fill="#2B6CB0"/><polygon points="80,33 50,48 50,82 80,67" fill="#1D4E80"/>',
+  '<path d="M30 30 L30 76 A20 7 0 0 0 70 76 L70 30 Z" fill="#B3231A"/><path d="M50 30 L50 83 A20 7 0 0 0 70 76 L70 30 Z" fill="#8A1A13"/><ellipse cx="50" cy="30" rx="20" ry="7" fill="#F0715F"/>',
+  '<polygon points="15,58 52,42 85,56 48,72" fill="#F8D676"/><polygon points="15,58 48,72 48,82 15,68" fill="#D9A51F"/><polygon points="85,56 48,72 48,82 85,66" fill="#A87C10"/><polygon points="15,22 26,17 26,53 15,58" fill="#D9A51F"/><polygon points="26,17 33,20 33,50 26,53" fill="#A87C10"/>',
+].map((shape) => "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${shape}</svg>`));
 function applyDemo(printers) {
-  const t = serverNow, paused = demo === "paused", preparing = demo === "preparing", n = paused ? 2 : preparing ? 1 : Number(demo) || 0;
+  const t = serverNow, paused = demo === "paused", preparing = demo === "preparing", done = demo === "done";
+  const n = paused ? 2 : preparing || done ? 1 : Number(demo) || 0;
   const jobs = [
     { file: "Demo calibration cube", progress: 0.62, left: 4020, layer: 148, layers: 240 },
     { file: "Demo vase", progress: 0.41, left: 1080, layer: 52, layers: 128 },
@@ -464,6 +470,10 @@ function applyDemo(printers) {
     if (p.tools) q.tools = p.tools.map((tool, k) => ({ ...tool, color: colors[k % colors.length], type: "PLA", active: k === (p.tools.length > 1 ? 1 : 0) }));
     q.tool = p.tools && p.tools.length > 1 ? 1 : 0;
     if (preparing) q.temps = q.temps.map((x) => x.label === "Nozzle" ? { ...x, t: 150 } : x);
+    if (done) Object.assign(q, { state: "complete", progress: 1, left: null, since: t - 300,
+      last: { file: jobs[i].file, status: "completed", end: t - 300, duration: 4380 } });
+    q.thumb = `demo${i}`;
+    croppedThumbs[q.thumb] = DEMO_PREVIEWS[i];
     return q;
   });
 }
