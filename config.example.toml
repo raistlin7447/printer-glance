@@ -23,11 +23,11 @@ fps = 10
 # Seconds between pictures from a camera that has no live stream, or whose stream failed.
 snapshot_seconds = 2
 
-# Minutes without a touch before deploy/kiosk.sh lets the attached display sleep, while no printer is printing, paused,
-# failed or just finished; 0 keeps it on. A tap wakes it without pressing anything on the page.
+# Minutes without a touch before deploy/kiosk.sh lets the attached display sleep, while no printer on screen is printing,
+# paused or just finished; 0 keeps it on. A tap wakes it without pressing anything on the page.
 screen_sleep_minutes = 10
 
-# Keep the display on while a printer is printing, paused, failed or just finished, and wake it when a print starts.
+# Keep the display on while a printer on screen is printing, paused or just finished, and wake it when a print starts.
 # Off lets it sleep during prints too.
 stay_on_while_printing = true
 

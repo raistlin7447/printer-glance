@@ -4,9 +4,10 @@
 url="${PRINTER_GLANCE_URL:-http://localhost:7180/}"
 
 # Applies the server's screen_sleep_minutes (0 keeps the display on), rechecking it every 10 s, and wakes the display
-# when a print starts unless stay_on_while_printing is off.
+# when a print starts or pauses unless stay_on_while_printing is off; only the change wakes it, so a print sent back to
+# the strip doesn't keep it on.
 xset s off -dpms
-applied="" browser_pid=$$  # exec below turns this shell into the browser; the loop ends with it
+applied="" was_busy=0 browser_pid=$$  # exec below turns this shell into the browser; the loop ends with it
 while kill -0 "$browser_pid" 2>/dev/null; do
   reply=$(curl -fsS --max-time 2 "${url%/}/api/state" | python3 -c 'import json, sys
 s = json.load(sys.stdin)
@@ -17,9 +18,10 @@ print(round(s.get("screen_sleep_minutes", 0) * 60), int(busy))') || { sleep 5; c
     if [ "$sleep_s" -gt 0 ]; then xset +dpms dpms "$sleep_s" "$sleep_s" "$sleep_s"; else xset -dpms; fi
     applied=$sleep_s
   fi
-  if [ "$busy" = 1 ] && [ "$sleep_s" -gt 0 ] && ! xset q | grep -q "Monitor is On"; then
+  if [ "$busy" = 1 ] && [ "$was_busy" = 0 ] && [ "$sleep_s" -gt 0 ] && ! xset q | grep -q "Monitor is On"; then
     xset dpms force on s reset
   fi
+  was_busy=$busy
   sleep 10
 done &
 

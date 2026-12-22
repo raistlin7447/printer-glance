@@ -9,7 +9,10 @@ import argparse
 import base64
 import email.utils
 import hashlib
+import ipaddress
+import itertools
 import json
+import math
 import mimetypes
 import os
 import re
@@ -29,6 +32,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OFFLINE_AFTER = 3  # failed polls in a row before a printer shows as offline
 HISTORY_S = 60
+META_RETRY_S = 10  # wait before asking again for a file's metadata after a failed request
 PREP_MAX_S = 3 * 3600  # longer than this from start to first layer is not a preparation to learn from
 UNSETTLED_S = 10  # retry interval while the newest history job still reads in_progress
 SPOOL_S = 60
@@ -79,6 +83,8 @@ def load_config(text, changes=None):
             right_type = isinstance(value, type(default)) or (isinstance(default, float) and isinstance(value, int))
             if not right_type or isinstance(value, bool) != isinstance(default, bool):
                 raise ValueError(f"{key} must be {TYPE_WORDS[type(default)]}")
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number")
             cfg[key] = raw[key]
     if not 1 <= cfg["port"] <= 65535:
         raise ValueError("port must be between 1 and 65535")
@@ -86,8 +92,9 @@ def load_config(text, changes=None):
         raise ValueError(f"video must be one of {', '.join(repr(v) for v in VIDEO_MODES)}")
     if not 0 < cfg["fps"] <= 60:
         raise ValueError("fps must be more than 0 and at most 60")
-    if cfg["snapshot_seconds"] < 0.5:
-        raise ValueError("snapshot_seconds must be at least 0.5")
+    for key, least in (("snapshot_seconds", 0.5), ("poll_seconds", 0.5), ("offline_poll_seconds", 0.5)):
+        if cfg[key] < least:
+            raise ValueError(f"{key} must be at least {least}")
     for key in ("screen_sleep_minutes", "done_minutes"):
         if cfg[key] < 0:
             raise ValueError(f"{key} must be 0 or more")
@@ -471,7 +478,7 @@ class Printer:
         self.keepalive_at, self.restart_at = 0.0, 0.0
         self.cam_lock = threading.Lock()
         self.cam_bytes, self.cam_at = None, 0.0
-        self.thumb_url, self.thumb_bytes = "", None
+        self.thumb_url, self.thumb_id, self.thumb_bytes, self.meta_retry_at = "", "", None, 0.0
         self.prep_s, self.prep_for, self.preparing_file, self.prep_paused = 0.0, None, None, False
         self.prep_times = prep_times or PrepTimes()
 
@@ -522,31 +529,38 @@ class Printer:
         video = self.stream[0] if self.stream and self.cfg["video"] == "live" else ""
         return {"cam": bool(self.camera_url), "video": video}
 
-    def metadata(self, filename):
-        if filename != self.meta_for:
-            self.meta_for, self.meta, self.thumb_url = filename, {}, ""
-            if filename:
-                try:
-                    self.meta = moonraker(f"{self.base}/server/files/metadata?filename={urllib.parse.quote(filename)}")
-                except (OSError, ValueError, KeyError):
-                    pass
-                thumb = pick_thumbnail(self.meta.get("thumbnails"))
-                if thumb:  # thumbnail paths are relative to the G-code file's folder
-                    folder = filename.rsplit("/", 1)[0] + "/" if "/" in filename else ""
-                    self.thumb_url = f"{self.base}/server/files/gcodes/{urllib.parse.quote(folder + thumb)}"
+    def metadata(self, filename, refresh=False):
+        """The file's slicer metadata, fetched again for each new print, since a re-upload keeps the name; a failed
+        request is retried after META_RETRY_S."""
+        retry = not self.meta and filename == self.meta_for and time.time() >= self.meta_retry_at
+        if filename == self.meta_for and not refresh and not retry:
+            return self.meta
+        self.meta_for, self.meta, self.thumb_url, self.thumb_id = filename, {}, "", ""
+        if not filename:
+            return self.meta
+        try:
+            self.meta = moonraker(f"{self.base}/server/files/metadata?filename={urllib.parse.quote(filename)}")
+        except (OSError, ValueError, KeyError):
+            self.meta_retry_at = time.time() + META_RETRY_S
+            return self.meta
+        thumb = pick_thumbnail(self.meta.get("thumbnails"))
+        if thumb:  # thumbnail paths are relative to the G-code file's folder
+            folder = filename.rsplit("/", 1)[0] + "/" if "/" in filename else ""
+            self.thumb_url = f"{self.base}/server/files/gcodes/{urllib.parse.quote(folder + thumb)}"
+            self.thumb_id = hashlib.sha1(f"{self.thumb_url}|{self.meta.get('modified')}".encode()).hexdigest()[:10]
         return self.meta
 
     def thumb_key(self):
-        return hashlib.sha1(self.thumb_url.encode()).hexdigest()[:10] if self.thumb_url else ""
+        return self.thumb_id
 
     def thumbnail(self, key):
         """The current print's thumbnail and its type, when `key` still names it."""
-        url = self.thumb_url
-        if not url or key != self.thumb_key():
+        url, thumb_id = self.thumb_url, self.thumb_id
+        if not url or not thumb_id or key != thumb_id:
             raise FileNotFoundError("no such thumbnail")
         cached = self.thumb_bytes
-        if not cached or cached[0] != url:
-            cached = self.thumb_bytes = (url, fetch(url, timeout=4)[0])
+        if not cached or cached[0] != thumb_id:
+            cached = self.thumb_bytes = (thumb_id, fetch(url, timeout=4)[0])
         return cached[1], mimetypes.guess_type(urllib.parse.urlsplit(url).path)[0] or "image/png"
 
     def history(self, state):
@@ -633,7 +647,8 @@ class Printer:
             return
         state = (status.get("print_stats") or {}).get("state")
         filename = (status.get("print_stats") or {}).get("filename") or ""
-        meta = self.metadata(filename) if state in ("printing", "paused", "complete", "cancelled", "error") else {}
+        new_print = state == "printing" and self.snapshot()["state"] not in ("printing", "paused")
+        meta = self.metadata(filename, new_print) if state in ("printing", "paused", "complete", "cancelled", "error") else {}
         spool = self.active_spool() if len(self.extruders) == 1 else None
         if filename != self.prep_for or state not in ("printing", "paused"):
             self.prep_s, self.prep_for = 0.0, filename
@@ -750,6 +765,19 @@ class SettingsEditor:
         return self.current()
 
 
+def known_host(host_header):
+    """Whether a Host header names this server: an IP address, localhost, or this machine's own host name. Refusing
+    other names stops a DNS-rebinding page from posting changes as if it came from this origin."""
+    host = urllib.parse.urlsplit("//" + host_header).hostname or ""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    me = socket.gethostname().lower().split(".")[0]
+    return host.lower() in ("localhost", me, me + ".local", socket.getfqdn().lower())
+
+
 def make_handler(printers, settings, editor=None):
     by_id = {p.cfg["id"]: p for p in printers}
     page = HERE / "static" / "index.html"
@@ -802,6 +830,10 @@ def make_handler(printers, settings, editor=None):
                 self.signal_webrtc(path)
 
         def change_settings(self):
+            if not known_host(self.headers.get("Host", "")):
+                self.reply(403, json.dumps({"error": "open this page by its IP address or host name to change settings"}).encode(),
+                           "application/json")
+                return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
                 # Only JSON is accepted, so another site's page can't send a change without a CORS preflight.
@@ -833,10 +865,12 @@ def make_handler(printers, settings, editor=None):
         def relay_mjpeg(self, url):
             """Pass an MJPEG stream through within the fps setting, reconnecting to the camera while the page watches."""
             gap, due = 1 / settings["fps"], 0.0
-            try:
+            try:  # no frame, no stream: the page's image fails and it falls back to snapshots
                 upstream = urllib.request.urlopen(url, timeout=5)
-            except OSError:
-                self.reply(502, b"camera not answering", "text/plain")
+                frames = mjpeg_frames(upstream)
+                first = [next(frames)]
+            except (OSError, ValueError, StopIteration):
+                self.reply(502, b"no MJPEG frames from the camera", "text/plain")
                 return
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -845,7 +879,7 @@ def make_handler(printers, settings, editor=None):
             while True:
                 try:
                     with upstream:
-                        for frame in mjpeg_frames(upstream):
+                        for frame in itertools.chain(first, frames):
                             due_next = pace(due, time.monotonic(), gap)
                             if due_next is None:
                                 continue
@@ -862,6 +896,7 @@ def make_handler(printers, settings, editor=None):
                         return
                     try:
                         upstream = urllib.request.urlopen(url, timeout=5)
+                        frames, first = mjpeg_frames(upstream), []
                         break
                     except OSError:
                         pass
