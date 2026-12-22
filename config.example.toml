@@ -12,6 +12,17 @@ locale = ""
 poll_seconds = 2
 offline_poll_seconds = 10
 
+# "live" plays a camera's live stream when Moonraker lists one the page can play (camera-streamer WebRTC or
+# mjpg-streamer MJPEG); "snapshot" shows still pictures. A printer can set its own video to override this.
+# Only the printers on screen stream; the ones in the bottom strip show no camera.
+video = "live"
+
+# Most frames per second passed on from an MJPEG stream. WebRTC streams play at the camera's own rate.
+fps = 10
+
+# Seconds between pictures from a camera that has no live stream, or whose stream failed.
+snapshot_seconds = 2
+
 # One [[printer]] section per printer, in the order they appear on screen.
 [[printer]]
 name = "Voron 2.4"
@@ -31,6 +42,7 @@ camera_keepalive = "snapmaker-monitor"
 #   camera = "http://voron.local/webcam/?action=snapshot"
 #                                 snapshot URL; when left out, the first enabled webcam in Moonraker is used,
 #                                 and "" turns the camera off
+#   video = "snapshot"            this printer's camera shows still pictures, whatever the video setting above says
 #   chamber_sensor = "temperature_sensor chamber"
 #                                 Klipper object to show as the chamber temperature; when left out, the first
 #                                 heater_generic, temperature_fan or temperature_sensor with "chamber" or

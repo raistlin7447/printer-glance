@@ -77,6 +77,19 @@ To switch back, run `sudo systemctl disable --now printer-glance-kiosk`, then `s
 
 See `config.example.toml`. Each printer needs a `name` and a `moonraker` address. Everything else is optional: an `id`, the camera URL, the chamber sensor, and `camera_keepalive = "snapmaker-monitor"`. Stock Snapmaker firmware stops writing camera frames a few minutes after the camera is opened; the keepalive option keeps them coming.
 
+## Live video
+
+Printers on screen play their camera live when Moonraker lists a stream the page can play:
+
+- **WebRTC from camera-streamer**, such as paxx's Snapmaker U1 firmware or Crowsnest. This is full motion at the camera's own rate. The server passes the WebRTC handshake to the camera, and the video then goes straight from the printer to the browser on your local network.
+- **MJPEG from mjpg-streamer**, which the server passes on, dropping frames above the `fps` setting.
+
+Every other camera shows a still picture every `snapshot_seconds`. So does a stream that fails, until it's tried again 15 seconds later. Set `video = "snapshot"` for a printer to turn its live video off.
+
+A Raspberry Pi 5 decodes the video in software. Three 1080p 30 fps streams used about a third of its CPU in testing.
+
+Each open page is one more WebRTC viewer of the camera, and Fluidd or Mainsail count too. A Snapmaker U1 running paxx's firmware froze when three viewers watched at once.
+
 ## Trying layouts
 
 Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused.

@@ -17,7 +17,7 @@ h2{margin:0}
 .card.attn{border:2px solid #F5A524}
 .card.off{background:#13161C;border-color:#222731}
 .cam{position:relative;background:#000;border-radius:10px;overflow:hidden}
-.cam img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.cam img,.cam video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
 .cam .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6B7280;font-size:14px;background:#1B1F27}
 .chip{display:inline-flex;align-items:center;gap:6px;font-weight:600;border-radius:999px;white-space:nowrap}
 .chip svg{flex:none}
@@ -67,7 +67,7 @@ h2{margin:0}
 </div>
 <script>
 "use strict";
-const POLL_MS = 2000, CAM_MS = 2000, DONE_FORWARD_S = 15 * 60;
+const POLL_MS = 2000, DONE_FORWARD_S = 15 * 60, LIVE_RETRY_MS = 15000;
 const demo = new URLSearchParams(location.search).get("demo");
 const ICON = {
   play: '<svg width="11" height="11" viewBox="0 0 12 12"><path d="M3 1.5v9l7-4.5z" fill="currentColor"/></svg>',
@@ -81,7 +81,8 @@ const ICON = {
 };
 
 let data = null, serverNow = 0, fetchedAt = 0, lastHtml = "", failed = 0, locale;
-const camImg = {}, camOk = {}, camTimer = {};
+const camImg = {}, camOk = {}, camTimer = {}, live = {}, liveFailedAt = {};
+let snapshotMs = 2000;
 let overrides = JSON.parse(localStorage.getItem("overrides") || "{}");
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -143,7 +144,8 @@ function swatch(t, printing) {
   return `<div class="sw ${t.color ? "" : "none"} ${printing && t.active && t.color ? "act" : ""}" style="background:${esc(t.color || "")}"></div>`;
 }
 function camBox(p, cls) {
-  const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access" : !p.cam ? "No camera" : camOk[p.id] === false ? "Camera not answering" : "";
+  const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access"
+    : !p.cam ? "No camera" : !wantsLive(p) && camOk[p.id] === false ? "Camera not answering" : "";
   return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}</div>`;
 }
 function headline(p) {
@@ -256,14 +258,90 @@ function render() {
     document.getElementById("stage").innerHTML = stage;
     document.getElementById("strip").innerHTML = strip;
   }
-  // Keep one <img> per camera and move it into the new layout, so a re-render never blanks a frame.
+  // Keep one picture element per camera and move it into the new layout, so a re-render never blanks a frame.
   document.querySelectorAll("[data-cam]").forEach((box) => {
     const id = box.dataset.cam, p = all.find((x) => x.id === id);
-    if (!p.cam || camOk[id] === false) return;
-    if (!camImg[id]) { camImg[id] = new Image(); camImg[id].alt = `${p.name} camera`; }
-    if (camImg[id].parentNode !== box) box.appendChild(camImg[id]);
+    if (!p.cam) return;
+    let el = null;
+    if (wantsLive(p)) {
+      el = startLive(p).el;
+      if (camImg[id]) camImg[id].remove();
+    } else if (camOk[id] !== false) {
+      el = camImg[id] || (camImg[id] = Object.assign(new Image(), { alt: `${p.name} camera` }));
+    }
+    if (el && el.parentNode !== box) box.appendChild(el);
   });
-  syncCams(fwd.filter((p) => p.cam).map((p) => p.id));
+  const shown = fwd.filter((p) => p.cam);
+  syncLive(shown.filter(wantsLive).map((p) => p.id));
+  syncCams(shown.filter((p) => !wantsLive(p)).map((p) => p.id));
+}
+
+// Live video plays only for printers on screen; after a stream fails, snapshots stand in for LIVE_RETRY_MS.
+function wantsLive(p) {
+  return Boolean(p.video) && !(Date.now() - (liveFailedAt[p.id] || 0) < LIVE_RETRY_MS);
+}
+function startLive(p) {
+  if (live[p.id]) return live[p.id];
+  const s = live[p.id] = { el: null, pc: null, started: Date.now() };
+  if (p.video === "mjpeg") {
+    s.el = Object.assign(new Image(), { alt: `${p.name} camera` });
+    s.el.onerror = () => liveFailed(p.id, s);
+    s.el.src = `/live/${p.id}?t=${Date.now()}`;
+  } else {
+    s.el = Object.assign(document.createElement("video"), { autoplay: true, muted: true, playsInline: true });
+    connectWebrtc(p.id, s).catch(() => liveFailed(p.id, s));
+  }
+  return s;
+}
+function stopLive(id) {
+  const s = live[id];
+  if (!s) return;
+  delete live[id];
+  if (s.pc) s.pc.close();
+  s.el.removeAttribute("src");  // ends an MJPEG download
+  s.el.remove();
+}
+function liveFailed(id, s) {
+  if (live[id] !== s) return;
+  liveFailedAt[id] = Date.now();
+  stopLive(id);
+  render();
+}
+// A WebRTC stream can freeze while its connection still reads "connected", so ten seconds without a new frame fails it.
+function checkLive() {
+  for (const [id, s] of Object.entries(live)) {
+    if (!(s.el instanceof HTMLVideoElement)) continue;
+    const frames = s.el.getVideoPlaybackQuality().totalVideoFrames;
+    if (frames !== s.frames) Object.assign(s, { frames, seen: Date.now() });
+    else if (Date.now() - (s.seen || s.started) > 10000) liveFailed(id, s);
+  }
+}
+setInterval(checkLive, 5000);
+function syncLive(ids) {
+  for (const id of Object.keys(live)) if (!ids.includes(id)) stopLive(id);
+}
+// camera-streamer's WebRTC handshake, signaled through the server; no ICE servers keeps it on the local network.
+async function connectWebrtc(id, s) {
+  const post = async (body) => {
+    const r = await fetch(`/webrtc/${id}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  };
+  const offer = await post({ type: "request", iceServers: [], keepAlive: true, timeout_s: 86400 });
+  if (live[id] !== s) return;
+  const pc = s.pc = new RTCPeerConnection({ iceServers: [] });
+  pc.ondatachannel = (e) => { if (e.channel.label === "keepalive") e.channel.onmessage = () => e.channel.send("pong"); };
+  pc.ontrack = (e) => { if (e.streams[0]) s.el.srcObject = e.streams[0]; };
+  pc.onicecandidate = (e) => { if (e.candidate) post({ type: "remote_candidate", id: offer.id, candidates: [e.candidate] }).catch(() => {}); };
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed"].includes(pc.connectionState)) liveFailed(id, s);
+    // A brief "disconnected" often recovers on its own.
+    else if (pc.connectionState === "disconnected") setTimeout(() => { if (pc.connectionState !== "connected") liveFailed(id, s); }, 5000);
+  };
+  pc.addTransceiver("video", { direction: "recvonly" });
+  await pc.setRemoteDescription({ type: offer.type, sdp: offer.sdp });
+  await pc.setLocalDescription(await pc.createAnswer());
+  await post({ type: pc.localDescription.type, id: offer.id, sdp: pc.localDescription.sdp });
 }
 
 // camTimer[id] holds the running refresh loop's token; a loop whose token was replaced or removed stops.
@@ -284,7 +362,7 @@ async function refreshCam(id, token) {
   } catch (e) { ok = false; }
   if (camTimer[id] !== token) return;
   if (camOk[id] !== ok) { camOk[id] = ok; render(); }
-  if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), CAM_MS);
+  if (camTimer[id] === token) token.timer = setTimeout(() => refreshCam(id, token), snapshotMs);
 }
 
 // ?demo=1, 2 or 3 fakes that many printers printing, and ?demo=paused fakes two with the second one paused.
@@ -312,6 +390,7 @@ async function poll() {
     const r = await fetch("/api/state", { cache: "no-store" });
     const j = await r.json();
     serverNow = j.now; fetchedAt = Date.now(); failed = 0; locale = pickLocale(j.locale);
+    snapshotMs = (j.snapshot_seconds || 2) * 1000;
     data = { printers: demo ? applyDemo(j.printers) : j.printers };
   } catch (e) { failed++; }
   try { render(); } finally { setTimeout(poll, POLL_MS); }

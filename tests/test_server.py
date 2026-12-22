@@ -1,5 +1,10 @@
+import io
 import sys
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -24,6 +29,13 @@ class Config(unittest.TestCase):
         self.assertEqual(p["moonraker"], "http://10.0.0.5:7126")
         self.assertEqual(p["camera"], "")
 
+    def test_video_is_live_unless_turned_off_globally_or_per_printer(self):
+        cfg = server.load_config('[[printer]]\nname = "A"\nmoonraker = "a"\n[[printer]]\nname = "B"\nmoonraker = "b"\nvideo = "snapshot"\n')
+        self.assertEqual([p["video"] for p in cfg["printers"]], ["live", "snapshot"])
+        self.assertEqual((cfg["fps"], cfg["snapshot_seconds"]), (10.0, 2.0))
+        cfg = server.load_config('video = "snapshot"\n[[printer]]\nname = "A"\nmoonraker = "a"\n')
+        self.assertEqual(cfg["printers"][0]["video"], "snapshot")
+
     def test_errors_name_the_problem(self):
         cases = {
             'port = "80"\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "port must be a whole number",
@@ -39,6 +51,10 @@ class Config(unittest.TestCase):
             '[[printer]]\nname = 5\nmoonraker = "a"\n': "name must be text",
             '[[printer]]\nname = "A"\nmoonraker = "a"\ncamera = 0\n': "camera must be text",
             '[[printer]]\nname = "A"\nmoonraker = "a"\nid = "My Printer"\n': "id may use only",
+            'video = "on"\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "video must be one of",
+            '[[printer]]\nname = "A"\nmoonraker = "a"\nvideo = "off"\n': "printer 1: video must be one of",
+            'fps = 0\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "fps must be more than 0",
+            'snapshot_seconds = 0.1\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "snapshot_seconds must be at least",
         }
         for text, expected in cases.items():
             with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
@@ -63,9 +79,20 @@ class Discovery(unittest.TestCase):
             {"enabled": True, "snapshot_url": "javascript:(function(){})()"},
             {"enabled": True, "snapshot_url": "/webcam/?action=snapshot"},
         ]
-        self.assertEqual(server.pick_camera(webcams, "http://p.local"), "http://p.local/webcam/?action=snapshot")
-        self.assertEqual(server.pick_camera([{"snapshot_url": "https://cam/x.jpg"}], "http://p"), "https://cam/x.jpg")
-        self.assertEqual(server.pick_camera([], "http://p"), "")
+        self.assertEqual(server.pick_camera(webcams, "http://p.local"), ("http://p.local/webcam/?action=snapshot", None))
+        self.assertEqual(server.pick_camera([{"snapshot_url": "https://cam/x.jpg"}], "http://p"), ("https://cam/x.jpg", None))
+        self.assertEqual(server.pick_camera([], "http://p"), ("", None))
+
+    def test_camera_live_stream_by_service(self):
+        def cam(service, stream):
+            return [{"snapshot_url": "/webcam/snapshot.jpg", "service": service, "stream_url": stream}]
+        web = "http://p"
+        self.assertEqual(server.pick_camera(cam("webrtc-camerastreamer", "/webcam/webrtc"), web)[1], ("webrtc", "http://p/webcam/webrtc"))
+        self.assertEqual(server.pick_camera(cam("mjpegstreamer", "/webcam/?action=stream"), web)[1],
+                         ("mjpeg", "http://p/webcam/?action=stream"))
+        self.assertIsNone(server.pick_camera(cam("mjpegstreamer-adaptive", "/webcam/?action=stream"), web)[1])
+        self.assertIsNone(server.pick_camera(cam("iframe", "javascript:(function(){})()"), web)[1])
+        self.assertIsNone(server.pick_camera(cam("mjpegstreamer", "http://your_IP:8080/?action=stream"), web)[1])
 
 
 class Formatting(unittest.TestCase):
@@ -154,6 +181,75 @@ class View(unittest.TestCase):
         v = server.make_view(PRINTER, self.status(), ["extruder"], "", {}, [{"color": "#1", "type": "", "name": ""}])
         self.assertEqual(v["tools"][0]["label"], "Spool")
 
+
+class FakeCamera(BaseHTTPRequestHandler):
+    """An MJPEG stream of ten tiny frames sent at once, then the end of the stream."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=boundarydonotcross")
+        self.end_headers()
+        self.wfile.write(b"".join(b"--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\n"
+                                  b"X-Timestamp: 1.0\r\n\r\njpeg%d\r\n" % n for n in range(10)))
+
+    def log_message(self, *args):
+        pass
+
+
+class StubPrinter:
+    def __init__(self, url):
+        self.cfg, self.url = {"id": "p"}, url
+
+    def snapshot(self):
+        return {"cam": True}
+
+    def live(self, kind):
+        return self.url if kind == "mjpeg" else ""
+
+
+class Relay(unittest.TestCase):
+    def serve(self, server_):
+        threading.Thread(target=server_.serve_forever, daemon=True).start()
+        self.addCleanup(server_.shutdown)
+        return f"http://127.0.0.1:{server_.server_address[1]}"
+
+    def test_relay_reframes_and_reconnects_the_camera_stream(self):
+        camera = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), FakeCamera))
+        handler = server.make_handler([StubPrinter(camera + "/stream")], {"locale": "", "snapshot_seconds": 2.0, "fps": 1.0})
+        glance = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+        first = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\n\r\njpeg0\r\n"
+        with urllib.request.urlopen(glance + "/live/p", timeout=5) as r:
+            self.assertIn("boundary=frame", r.headers["Content-Type"])
+            self.assertEqual(r.read(len(first)), first)
+            # the fake camera's stream ends after ten frames, so the next frame comes from a reconnection
+            self.assertEqual(r.read(len(first)), first)
+
+    def test_relay_answers_502_when_the_camera_is_down(self):
+        handler = server.make_handler([StubPrinter("http://127.0.0.1:9/none")], {"locale": "", "snapshot_seconds": 2.0, "fps": 1.0})
+        glance = self.serve(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(glance + "/live/p", timeout=5)
+        self.assertEqual(caught.exception.code, 502)
+
+
+class Pacing(unittest.TestCase):
+    def test_frames_parse_by_content_length(self):
+        data = (b"--b\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\nabc\r\n"
+                b"--b\r\ncontent-length: 2\r\n\r\nde\r\n--b\r\nContent-Type: image/jpeg\r\n\r\nxyz")
+        self.assertEqual(list(server.mjpeg_frames(io.BytesIO(data))), [b"abc", b"de"])
+
+    def test_pace_averages_the_fps_setting(self):
+        due, sent = 0.0, 0
+        for n in range(150):  # 10 seconds of a 15 fps camera, capped at 10 fps
+            due_next = server.pace(due, n / 15, 0.1)
+            if due_next is not None:
+                due, sent = due_next, sent + 1
+        self.assertAlmostEqual(sent, 100, delta=2)
+
+    def test_pace_does_not_burst_after_a_gap(self):
+        due = server.pace(0.0, 100.0, 0.1)
+        self.assertAlmostEqual(due, 100.1)
+        self.assertIsNone(server.pace(due, 100.01, 0.1))
 
 if __name__ == "__main__":
     unittest.main()

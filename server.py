@@ -11,6 +11,7 @@ import email.utils
 import json
 import os
 import re
+import select
 import socket
 import threading
 import time
@@ -28,11 +29,16 @@ HISTORY_S = 60
 UNSETTLED_S = 10  # retry interval while the newest history job still reads in_progress
 SPOOL_S = 60
 CAM_CACHE_S = 1.5
+RECONNECT_S = 2
 KEEPALIVE_S = 5
 STALE_FRAME_S = 15  # a Snapmaker monitor frame older than this means the camera monitor stopped
 
-SETTINGS = {"bind": "0.0.0.0", "port": 7180, "locale": "", "poll_seconds": 2.0, "offline_poll_seconds": 10.0}
-PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive"}
+SETTINGS = {"bind": "0.0.0.0", "port": 7180, "locale": "", "poll_seconds": 2.0, "offline_poll_seconds": 10.0,
+            "video": "live", "fps": 10.0, "snapshot_seconds": 2.0}
+PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive", "video"}
+VIDEO_MODES = ("live", "snapshot")
+# Moonraker webcam services mapped to how the page plays them live; a new entry also needs a player in index.html.
+LIVE_SERVICES = {"webrtc-camerastreamer": "webrtc", "mjpegstreamer": "mjpeg"}
 KEEPALIVES = ("", "snapmaker-monitor")
 TYPE_WORDS = {int: "a whole number", float: "a number", str: "text in quotes"}
 
@@ -62,6 +68,12 @@ def load_config(text):
             cfg[key] = raw[key]
     if not 1 <= cfg["port"] <= 65535:
         raise ValueError("port must be between 1 and 65535")
+    if cfg["video"] not in VIDEO_MODES:
+        raise ValueError(f"video must be one of {', '.join(repr(v) for v in VIDEO_MODES)}")
+    if not 0 < cfg["fps"] <= 60:
+        raise ValueError("fps must be more than 0 and at most 60")
+    if cfg["snapshot_seconds"] < 0.5:
+        raise ValueError("snapshot_seconds must be at least 0.5")
     printers = raw.get("printer")
     if not isinstance(printers, list) or not printers:
         raise ValueError("add at least one [[printer]] section")
@@ -96,12 +108,15 @@ def load_config(text):
             raise ValueError(f"printer {n}: camera_keepalive must be one of {', '.join(repr(k) for k in KEEPALIVES)}")
         if p.get("camera_keepalive") and url.scheme != "http":
             raise ValueError(f"printer {n}: camera_keepalive needs an http:// moonraker address")
+        if p.get("video", cfg["video"]) not in VIDEO_MODES:
+            raise ValueError(f"printer {n}: video must be one of {', '.join(repr(v) for v in VIDEO_MODES)}")
         cfg["printers"].append({
             "id": pid, "name": p["name"], "moonraker": moonraker,
             "web": (p.get("web") or f"{url.scheme}://{host}").rstrip("/"),
             "camera": p.get("camera"),  # None: ask Moonraker; "": no camera
             "chamber_sensor": p.get("chamber_sensor", ""),
             "camera_keepalive": p.get("camera_keepalive", ""),
+            "video": p.get("video", cfg["video"]),
         })
     return cfg
 
@@ -121,17 +136,48 @@ def find_chamber(objects):
     return ""
 
 
+def absolute_url(url, web):
+    """A webcam URL from Moonraker made absolute against the web interface, or "" for a placeholder or script."""
+    url = (url or "").strip() if isinstance(url, str) else ""
+    if "your_ip" in url.lower():
+        return ""
+    if url.startswith(("http://", "https://")):
+        return url
+    return web + url if url.startswith("/") else ""
+
+
 def pick_camera(webcams, web):
-    """Snapshot URL of the first enabled webcam Moonraker lists, made absolute against the web interface."""
+    """The first enabled webcam Moonraker lists: its snapshot URL, and (kind, URL) of a live stream the page can play."""
     for cam in webcams:
-        url = (cam.get("snapshot_url") or "").strip()
-        if not cam.get("enabled", True) or not url or "your_ip" in url.lower():
+        snapshot = absolute_url(cam.get("snapshot_url"), web)
+        if not cam.get("enabled", True) or not snapshot:
             continue
-        if url.startswith(("http://", "https://")):
-            return url
-        if url.startswith("/"):
-            return web + url
-    return ""
+        kind = LIVE_SERVICES.get(cam.get("service"))
+        stream = absolute_url(cam.get("stream_url"), web) if kind else ""
+        return snapshot, ((kind, stream) if stream else None)
+    return "", None
+
+
+def pace(due, now, gap):
+    """When the frame after this one may go out, or None to drop this one; averages one frame per gap."""
+    if now < due:
+        return None
+    return now + gap if due + gap <= now else due + gap  # a stream that fell behind starts a new schedule
+
+
+def mjpeg_frames(stream):
+    """The JPEG frames of a multipart MJPEG stream, found by each part's Content-Length; ends when the stream does."""
+    while line := stream.readline():
+        if not line.startswith(b"--"):
+            continue
+        length = None
+        while (header := stream.readline()) not in (b"\r\n", b"\n", b""):
+            name, _, value = header.partition(b":")
+            if name.strip().lower() == b"content-length":
+                length = int(value)
+        if length is None:
+            return
+        yield stream.read(length)
 
 
 def pretty_file(path):
@@ -324,7 +370,7 @@ class Printer:
                      "since": time.time(), "cam": False}
         self.fails = 0
         self.discovered = False
-        self.extruders, self.chamber, self.query, self.camera_url = ["extruder"], "", "", ""
+        self.extruders, self.chamber, self.query, self.camera_url, self.stream = ["extruder"], "", "", "", None
         self.meta_for, self.meta = None, {}
         self.last_job, self.history_at, self.history_state = None, 0.0, None
         self.spoolman, self.spool, self.spool_at = True, None, 0.0
@@ -357,16 +403,27 @@ class Printer:
             parts.append("print_task_config=filament_exist,filament_color_rgba,filament_type")
         self.query = "&".join(parts)
         if self.cfg["camera"] is not None:
-            self.camera_url = self.cfg["camera"]
+            self.camera_url, self.stream = self.cfg["camera"], None
         else:
             try:
-                self.camera_url = pick_camera(moonraker(f"{self.base}/server/webcams/list")["webcams"], self.cfg["web"])
+                self.camera_url, self.stream = pick_camera(moonraker(f"{self.base}/server/webcams/list")["webcams"],
+                                                           self.cfg["web"])
             except (OSError, ValueError, KeyError):
-                self.camera_url = ""
+                self.camera_url, self.stream = "", None
         self.spoolman = True
         self.discovered = True
         log(f"{self.cfg['id']}: tools {', '.join(self.extruders)}; chamber {self.chamber or 'none'}; "
-            f"camera {self.camera_url or 'none'}")
+            f"camera {self.camera_url or 'none'}; live video {self.stream[0] if self.stream else 'none'}")
+
+    def live(self, kind):
+        """The live stream's URL when it is of this kind and live video is on for this printer, else ""."""
+        if self.stream and self.stream[0] == kind and self.cfg["video"] == "live":
+            return self.stream[1]
+        return ""
+
+    def camera_fields(self):
+        video = self.stream[0] if self.stream and self.cfg["video"] == "live" else ""
+        return {"cam": bool(self.camera_url), "video": video}
 
     def metadata(self, filename):
         if filename != self.meta_for:
@@ -458,7 +515,7 @@ class Printer:
             info = moonraker(f"{self.base}/server/info")  # Moonraker answers but Klipper is not ready
             self.publish({"id": self.cfg["id"], "name": self.cfg["name"], "state": "klippy",
                           "message": f"Klipper is {info.get('klippy_state', 'not ready')}",
-                          "cam": bool(self.camera_url), "last": self.history("klippy")})
+                          **self.camera_fields(), "last": self.history("klippy")})
             return
         state = (status.get("print_stats") or {}).get("state")
         filename = (status.get("print_stats") or {}).get("filename") or ""
@@ -467,7 +524,7 @@ class Printer:
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
                          tool_list(status, self.extruders, spool))
         view["last"] = self.history(view["state"])
-        view["cam"] = bool(self.camera_url)
+        view.update(self.camera_fields())
         if view["state"] == "klippy":
             self.discovered = False
         self.publish(view)
@@ -511,7 +568,8 @@ def make_handler(printers, settings):
                 if path in ("/", "/index.html"):
                     self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
                 elif path == "/api/state":
-                    body = {"now": time.time(), "locale": settings["locale"], "printers": [p.snapshot() for p in printers]}
+                    body = {"now": time.time(), "locale": settings["locale"], "snapshot_seconds": settings["snapshot_seconds"],
+                            "printers": [p.snapshot() for p in printers]}
                     self.reply(200, json.dumps(body).encode(), "application/json")
                 elif path.startswith("/cam/") and path[5:] in by_id:
                     p = by_id[path[5:]]
@@ -522,10 +580,77 @@ def make_handler(printers, settings):
                         self.reply(200, p.camera(), "image/jpeg")
                     except OSError:
                         self.reply(502, b"camera not answering", "text/plain")
+                elif path.startswith("/live/") and path[6:] in by_id and by_id[path[6:]].snapshot().get("cam"):
+                    url = by_id[path[6:]].live("mjpeg")
+                    if url:
+                        self.relay_mjpeg(url)
+                    else:
+                        self.reply(404, b"no live stream", "text/plain")
                 else:
                     self.reply(404, b"not found", "text/plain")
             except ConnectionError:
                 pass  # the browser closed the connection mid-reply
+
+        def do_POST(self):
+            """Pass the page's WebRTC signaling to camera-streamer, which answers no cross-origin requests."""
+            path = urllib.parse.urlsplit(self.path).path
+            p = by_id.get(path[8:]) if path.startswith("/webrtc/") else None
+            url = p.live("webrtc") if p else ""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not url or not 0 < length <= 65536:
+                    self.reply(404 if not url else 400, b"no WebRTC stream" if not url else b"bad request", "text/plain")
+                    return
+                try:
+                    self.reply(200, fetch(url, timeout=5, data=self.rfile.read(length))[0], "application/json")
+                except OSError:
+                    self.reply(502, b"camera not answering", "text/plain")
+            except (ConnectionError, ValueError):
+                pass
+
+        def relay_mjpeg(self, url):
+            """Pass an MJPEG stream through within the fps setting, reconnecting to the camera while the page watches."""
+            gap, due = 1 / settings["fps"], 0.0
+            try:
+                upstream = urllib.request.urlopen(url, timeout=5)
+            except OSError:
+                self.reply(502, b"camera not answering", "text/plain")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while True:
+                try:
+                    with upstream:
+                        for frame in mjpeg_frames(upstream):
+                            due_next = pace(due, time.monotonic(), gap)
+                            if due_next is None:
+                                continue
+                            due = due_next
+                            try:
+                                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n%s\r\n"
+                                                 % (len(frame), frame))
+                            except OSError:
+                                return  # the browser closed the connection
+                except (OSError, ValueError):
+                    pass
+                while True:  # the camera stream ended: try again until it answers or the browser leaves
+                    if self.client_gone(RECONNECT_S):
+                        return
+                    try:
+                        upstream = urllib.request.urlopen(url, timeout=5)
+                        break
+                    except OSError:
+                        pass
+
+        def client_gone(self, wait):
+            """Wait up to `wait` seconds, and say whether the browser closed the connection meanwhile."""
+            readable, _, _ = select.select([self.connection], [], [], wait)
+            try:
+                return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+            except OSError:
+                return True
 
         def reply(self, code, body, ctype):
             self.send_response(code)
