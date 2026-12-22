@@ -1,5 +1,6 @@
 import io
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -124,6 +125,83 @@ class ThumbnailKey(unittest.TestCase):
             p.thumbnail("0123456789")
 
 
+class PrepLearning(unittest.TestCase):
+    def test_median_of_the_last_five_and_kept_across_restarts(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            times = server.PrepTimes(path)
+            self.assertEqual(times.typical("u1"), 0.0)
+            for s in (900, 100, 200, 300, 400, 500):
+                times.add("u1", s)
+            self.assertEqual(times.typical("u1"), 300)  # 900 fell out of the last five
+            self.assertEqual(server.PrepTimes(path).typical("u1"), 300)
+
+    def test_an_unreadable_file_starts_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "state.json"
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(server.PrepTimes(path).typical("u1"), 0.0)
+
+    def test_poll_learns_the_time_to_the_first_layer(self):
+        layers = {"layer": 0, "total": 100.0}
+
+        def fake_moonraker(url, timeout=3, body=None):
+            if "/printer/objects/list" in url:
+                return {"objects": ["print_stats", "toolhead", "extruder", "heater_bed"]}
+            if "/printer/objects/query" in url:
+                return {"status": {"print_stats": {"state": "printing", "filename": "a.gcode", "print_duration": 50.0,
+                                                   "total_duration": layers["total"],
+                                                   "info": {"current_layer": layers["layer"], "total_layer": 10}},
+                                   "display_status": {"progress": 0.01}, "webhooks": {"state": "ready"},
+                                   "toolhead": {"extruder": "extruder"}, "extruder": {"temperature": 200, "target": 200}}}
+            if "/history/list" in url:
+                return {"jobs": []}
+            if "/server/files/metadata" in url:
+                return {"estimated_time": 1000}
+            raise OSError("not faked")
+
+        cfg = server.load_config('[[printer]]\nname = "A"\nmoonraker = "a"\ncamera = ""\n')
+        times = server.PrepTimes()
+        printer = server.Printer(cfg["printers"][0], cfg, times)
+        original, server.moonraker = server.moonraker, fake_moonraker
+        self.addCleanup(setattr, server, "moonraker", original)
+        printer.poll()
+        self.assertTrue(printer.snapshot()["preparing"])
+        layers.update(layer=1, total=280.0)
+        printer.poll()
+        self.assertFalse(printer.snapshot()["preparing"])
+        self.assertEqual(times.typical("a"), 280.0)
+        printer.poll()  # later polls of the same print learn nothing more
+        self.assertEqual(times.data["a"], [280.0])
+
+    def test_a_pause_while_preparing_teaches_nothing(self):
+        state = {"state": "printing", "layer": 0, "duration": 0.0}
+
+        def fake_moonraker(url, timeout=3, body=None):
+            if "/printer/objects/list" in url:
+                return {"objects": ["print_stats", "toolhead", "extruder"]}
+            if "/printer/objects/query" in url:
+                return {"status": {"print_stats": {"state": state["state"], "filename": "b.gcode", "print_duration": state["duration"],
+                                                   "total_duration": 900.0,
+                                                   "info": {"current_layer": state["layer"], "total_layer": 10}},
+                                   "display_status": {"progress": 0.01}, "webhooks": {"state": "ready"},
+                                   "toolhead": {"extruder": "extruder"}, "extruder": {"temperature": 200, "target": 200}}}
+            if "/history/list" in url:
+                return {"jobs": []}
+            return {}
+
+        cfg = server.load_config('[[printer]]\nname = "A"\nmoonraker = "a"\ncamera = ""\n')
+        times = server.PrepTimes()
+        printer = server.Printer(cfg["printers"][0], cfg, times)
+        original, server.moonraker = server.moonraker, fake_moonraker
+        self.addCleanup(setattr, server, "moonraker", original)
+        for step in ({}, {"state": "paused"}, {"state": "printing"}, {"layer": 1, "duration": 50.0}):
+            state.update(step)
+            printer.poll()
+        self.assertFalse(printer.snapshot()["preparing"])
+        self.assertEqual(times.typical("a"), 0.0)
+
+
 class Formatting(unittest.TestCase):
     def test_pretty_file(self):
         self.assertEqual(server.pretty_file("sub/Benchy_PLA_1h2m.gcode"), "Benchy_PLA_1h2m")
@@ -191,9 +269,9 @@ class View(unittest.TestCase):
         self.assertEqual([(t["label"], t["active"]) for t in v["tools"]], [("T0", False), ("T1", True)])
         self.assertAlmostEqual(v["left"], 1800)
 
-    def test_no_time_left_until_the_first_extrusion(self):
+    def test_preparing_until_the_first_extrusion(self):
         v = server.make_view(PRINTER, self.status(print_duration=0.0), ["extruder"], "", {"estimated_time": 3600}, None)
-        self.assertEqual((v["state"], v["preparing"], v["left"]), ("printing", True, None))
+        self.assertEqual((v["state"], v["preparing"]), ("printing", True))
         v = server.make_view(PRINTER, self.status(), ["extruder"], "", {"estimated_time": 3600}, None)
         self.assertFalse(v["preparing"])
         self.assertIsNotNone(v["left"])
@@ -202,11 +280,20 @@ class View(unittest.TestCase):
         st = self.status(print_duration=150.0, info={"current_layer": 0, "total_layer": 45})
         st["display_status"]["progress"] = 0.01
         v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 3600}, None)
-        self.assertEqual((v["preparing"], v["left"]), (True, None))
+        self.assertTrue(v["preparing"])
         st = self.status(print_duration=150.0, info={"current_layer": None, "total_layer": None})
         self.assertFalse(server.make_view(PRINTER, st, ["extruder"], "", {}, None)["preparing"])
         st = self.status(print_duration=150.0, info={"current_layer": None, "total_layer": 45})  # never reports a layer
         self.assertFalse(server.make_view(PRINTER, st, ["extruder"], "", {}, None)["preparing"])
+
+    def test_preparing_time_left_adds_the_rest_of_the_usual_preparation(self):
+        st = self.status(print_duration=0.0, total_duration=120.0)
+        v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 3600}, None, typical_prep=300.0)
+        self.assertAlmostEqual(v["left"], 3600 + 180)
+        st = self.status(print_duration=0.0, total_duration=500.0)  # longer than usual: only the print is left
+        v = server.make_view(PRINTER, st, ["extruder"], "", {"estimated_time": 3600}, None, typical_prep=300.0)
+        self.assertAlmostEqual(v["left"], 3600)
+        self.assertIsNone(server.make_view(PRINTER, st, ["extruder"], "", {}, None, typical_prep=300.0)["left"])
 
     def test_time_left_leaves_out_the_preparation(self):
         st = self.status(print_duration=900.0)  # 25% done, of which 300 s were before the first layer

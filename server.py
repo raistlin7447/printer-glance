@@ -15,6 +15,7 @@ import os
 import re
 import select
 import socket
+import statistics
 import threading
 import time
 import tomllib
@@ -28,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OFFLINE_AFTER = 3  # failed polls in a row before a printer shows as offline
 HISTORY_S = 60
+PREP_MAX_S = 3 * 3600  # longer than this from start to first layer is not a preparation to learn from
 UNSETTLED_S = 10  # retry interval while the newest history job still reads in_progress
 SPOOL_S = 60
 CAM_CACHE_S = 1.5
@@ -227,6 +229,11 @@ def hex_color(value):
     return "#" + m.group(1).upper() if m else None
 
 
+def prep_left(estimate, elapsed, typical_prep):
+    """Seconds left while preparing: the slicer's print time plus whatever remains of the usual preparation."""
+    return estimate + max(0.0, typical_prep - elapsed) if estimate else None
+
+
 def tool_list(status, extruders, spool):
     """What each tool or lane has loaded, or None when the printer gives no way to know."""
     task = status.get("print_task_config")
@@ -255,8 +262,9 @@ def tool_list(status, extruders, spool):
     return None
 
 
-def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0):
-    """What the page shows for one printer; `prep_s` is the print time Klipper counted before the first layer."""
+def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0, typical_prep=0.0):
+    """What the page shows for one printer. `prep_s` is the print time Klipper counted before the first layer, and
+    `typical_prep` how long this printer usually takes from starting a print to its first layer."""
     ps = status.get("print_stats") or {}
     state = ps.get("state") or "standby"
     message = ps.get("message") or (status.get("display_status") or {}).get("message") or ""
@@ -287,7 +295,8 @@ def make_view(cfg, status, extruders, chamber, meta, tools, prep_s=0.0):
     return {
         "id": cfg["id"], "name": cfg["name"], "state": state, "message": message,
         "file": pretty_file(ps.get("filename")), "progress": progress,
-        "left": time_left(progress, max(0.0, duration - prep_s), meta.get("estimated_time")) if active_job and not preparing else None,
+        "left": prep_left(meta.get("estimated_time"), ps.get("total_duration") or 0.0, typical_prep) if preparing
+        else time_left(progress, max(0.0, duration - prep_s), meta.get("estimated_time")) if active_job else None,
         "preparing": preparing,
         "layer": info.get("current_layer"), "layers": info.get("total_layer") or meta.get("layer_count"),
         "tool": active, "multi": len(extruders) > 1, "temps": temps, "tools": tools,
@@ -384,8 +393,43 @@ class WebSocket:
             self.sock.close()
 
 
+class PrepTimes:
+    """How long each printer's recent prints took from starting to their first layer, kept in a JSON file."""
+
+    KEEP = 5
+
+    def __init__(self, path=None):
+        self.path, self.lock, self.data = path, threading.Lock(), {}
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8")) if path else {}
+            self.data = {pid: [float(s) for s in times][-self.KEEP:] for pid, times in saved.items()}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            log(f"ignoring {path}: {e}")
+
+    def add(self, pid, seconds):
+        with self.lock:
+            times = self.data.setdefault(pid, [])
+            times.append(round(seconds, 1))
+            del times[:-self.KEEP]
+            if self.path:
+                try:
+                    tmp = self.path.with_name(self.path.name + ".tmp")
+                    tmp.write_text(json.dumps(self.data), encoding="utf-8")
+                    os.replace(tmp, self.path)
+                except OSError as e:
+                    log(f"could not save {self.path}: {e}")
+
+    def typical(self, pid):
+        """The median of the printer's recent preparation times, or 0 before it has any."""
+        with self.lock:
+            times = self.data.get(pid)
+            return statistics.median(times) if times else 0.0
+
+
 class Printer:
-    def __init__(self, cfg, settings):
+    def __init__(self, cfg, settings, prep_times=None):
         self.cfg = cfg
         self.settings = settings
         self.base = cfg["moonraker"]
@@ -402,7 +446,8 @@ class Printer:
         self.cam_lock = threading.Lock()
         self.cam_bytes, self.cam_at = None, 0.0
         self.thumb_url, self.thumb_bytes = "", None
-        self.prep_s, self.prep_for = 0.0, None
+        self.prep_s, self.prep_for, self.preparing_file, self.prep_paused = 0.0, None, None, False
+        self.prep_times = prep_times or PrepTimes()
 
     def snapshot(self):
         with self.lock:
@@ -567,9 +612,23 @@ class Printer:
         if filename != self.prep_for or state not in ("printing", "paused"):
             self.prep_s, self.prep_for = 0.0, filename
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
-                         tool_list(status, self.extruders, spool), self.prep_s)
+                         tool_list(status, self.extruders, spool), self.prep_s, self.prep_times.typical(self.cfg["id"]))
+        ps = status.get("print_stats") or {}
         if view.get("preparing"):
-            self.prep_s = (status.get("print_stats") or {}).get("print_duration") or 0.0
+            if self.preparing_file != filename:
+                self.preparing_file, self.prep_paused = filename, False
+            self.prep_s = ps.get("print_duration") or 0.0
+        elif view["state"] == "printing" and self.preparing_file == filename:
+            # The first layer just began. Klipper's total includes pauses, and a print past 10% of its file stopped
+            # preparing without reporting a layer, so neither one teaches a preparation time.
+            total = ps.get("total_duration") or 0.0
+            if 0 < total < PREP_MAX_S and not self.prep_paused and view["progress"] < 0.1:
+                self.prep_times.add(self.cfg["id"], total)
+            self.preparing_file = None
+        elif view["state"] == "paused" and self.preparing_file == filename:
+            self.prep_paused = True
+        else:
+            self.preparing_file = None
         view["last"] = self.history(view["state"])
         view.update(self.camera_fields())
         view["thumb"] = self.thumb_key() if meta else ""
@@ -747,7 +806,8 @@ def main():
         settings = load_config(Path(args.config).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise SystemExit(f"{args.config}: {e}")
-    printers = [Printer(c, settings) for c in settings["printers"]]
+    prep_times = PrepTimes(Path(args.config).resolve().with_name("printer-glance-state.json"))
+    printers = [Printer(c, settings, prep_times) for c in settings["printers"]]
     if args.check:
         raise SystemExit(0 if check(printers) else 1)
     for p in printers:

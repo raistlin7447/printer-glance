@@ -186,7 +186,7 @@ function stateText(p) {
   return `<div class="soft">Ready to print.<br><span class="muted">Last: ${esc(lastJob(p))}</span></div>`;
 }
 
-// A print that hasn't reached its first layer shows what the printer is doing instead of progress or a finish time.
+// A print that hasn't reached its first layer shows what the printer is doing instead of progress.
 function prepStep(p) {
   const heating = (p.temps || []).filter((t) => t.target && t.t != null && t.t < t.target - 3);
   if (!heating.length) return "Homing and calibrating";
@@ -197,6 +197,7 @@ function prepBody(p, big) {
   return `<div class="muted ell" style="font-size:${big ? 14 : 13}px">${esc(p.file)}</div>
     <div style="font-size:${big ? 40 : 26}px;font-weight:800;line-height:1.1">Preparing</div>
     <div class="soft" style="font-size:${big ? 18 : 14}px">${esc(prepStep(p))}</div>
+    ${p.left != null ? `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:${big ? 28 : 15}px;font-weight:700">${dur(p.left)} left</span><span class="soft" style="font-size:${big ? 16 : 13}px">done ${clock(now() + p.left)}</span></div>` : ""}
     <div class="muted" style="font-size:${big ? 14 : 13}px">Started ${m < 1 ? "just now" : `${dur(now() - p.since)} ago`}</div>`;
 }
 
@@ -259,7 +260,7 @@ function pill(p) {
   const k = kind(p);
   const badge = p.state === "printing" && !k.prep ? `${Math.floor(p.progress * 100)}%` : k.icon;
   let fact = k.chip;
-  if (k.prep) fact = `Preparing · ${prepStep(p).toLowerCase()}`;
+  if (k.prep) fact = `Preparing · ${p.left != null ? `${dur(p.left)} left` : prepStep(p).toLowerCase()}`;
   else if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
   else if (p.state === "paused") fact = `Paused ${dur(now() - p.since)}`;
   else if (p.state === "complete" && p.last) fact = ["Done", p.last.end ? whenText(p.last.end) : "", p.last.duration ? `· took ${dur(p.last.duration)}` : ""].filter(Boolean).join(" ");
@@ -433,7 +434,7 @@ function applyDemo(printers) {
     if (i >= n || i >= jobs.length) return p;
     const q = { ...p, ...jobs[i], state: "printing", message: "", since: t - 600, cam: p.cam };
     if (paused && i === 1) Object.assign(q, { state: "paused", message: "Filament runout", since: t - 240 });
-    if (preparing) Object.assign(q, { preparing: true, progress: 0, left: null, layer: null, since: t - 150 });
+    if (preparing) Object.assign(q, { preparing: true, progress: 0, left: 4380, layer: null, since: t - 150 });
     q.temps = (p.temps || []).map((x) => x.label === "Nozzle" ? { ...x, t: 215, target: 215 } : x.label === "Bed" ? { ...x, t: 60, target: 60 } : x);
     if (p.tools) q.tools = p.tools.map((tool, k) => ({ ...tool, color: colors[k % colors.length], type: "PLA", active: k === (p.tools.length > 1 ? 1 : 0) }));
     q.tool = p.tools && p.tools.length > 1 ? 1 : 0;
