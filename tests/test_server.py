@@ -55,6 +55,7 @@ class Config(unittest.TestCase):
             '[[printer]]\nname = "A"\nmoonraker = "a"\nvideo = "off"\n': "printer 1: video must be one of",
             'fps = 0\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "fps must be more than 0",
             'snapshot_seconds = 0.1\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "snapshot_seconds must be at least",
+            'screen_sleep_minutes = -1\n[[printer]]\nname = "A"\nmoonraker = "a"\n': "screen_sleep_minutes must be 0",
         }
         for text, expected in cases.items():
             with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
@@ -93,6 +94,34 @@ class Discovery(unittest.TestCase):
         self.assertIsNone(server.pick_camera(cam("mjpegstreamer-adaptive", "/webcam/?action=stream"), web)[1])
         self.assertIsNone(server.pick_camera(cam("iframe", "javascript:(function(){})()"), web)[1])
         self.assertIsNone(server.pick_camera(cam("mjpegstreamer", "http://your_IP:8080/?action=stream"), web)[1])
+
+
+class Thumbnails(unittest.TestCase):
+    def thumb(self, w, h, ext="png"):
+        return {"width": w, "height": h, "size": 1, "relative_path": f".thumbs/a-{w}x{h}.{ext}"}
+
+    def test_smallest_at_least_200_wins(self):
+        thumbs = [self.thumb(48, 48), self.thumb(300, 300), self.thumb(220, 220), self.thumb(96, 96)]
+        self.assertEqual(server.pick_thumbnail(thumbs), ".thumbs/a-220x220.png")
+
+    def test_largest_when_none_is_big_enough(self):
+        self.assertEqual(server.pick_thumbnail([self.thumb(48, 48), self.thumb(160, 120)]), ".thumbs/a-160x120.png")
+
+    def test_skips_formats_a_browser_cannot_show(self):
+        self.assertEqual(server.pick_thumbnail([self.thumb(300, 300, "qoi"), self.thumb(96, 96)]), ".thumbs/a-96x96.png")
+        self.assertEqual(server.pick_thumbnail([self.thumb(300, 300, "qoi")]), "")
+        self.assertEqual(server.pick_thumbnail(None), "")
+
+
+class ThumbnailKey(unittest.TestCase):
+    def test_a_stale_key_gets_no_thumbnail(self):
+        cfg = server.load_config('[[printer]]\nname = "A"\nmoonraker = "a"\n')
+        p = server.Printer(cfg["printers"][0], cfg)
+        p.thumb_url = "http://a:7125/server/files/gcodes/.thumbs/new-300x300.png"
+        p.thumb_bytes = (p.thumb_url, b"png")
+        self.assertEqual(p.thumbnail(p.thumb_key()), (b"png", "image/png"))
+        with self.assertRaises(FileNotFoundError):
+            p.thumbnail("0123456789")
 
 
 class Formatting(unittest.TestCase):

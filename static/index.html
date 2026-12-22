@@ -18,6 +18,7 @@ h2{margin:0}
 .card.off{background:#13161C;border-color:#222731}
 .cam{position:relative;background:#000;border-radius:10px;overflow:hidden}
 .cam img,.cam video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.cam img.thumb{inset:auto 8px 8px auto;width:28%;max-width:130px;height:auto;aspect-ratio:1;background:rgba(14,17,22,.85);border:1px solid #2E3541;border-radius:10px;padding:6px;box-sizing:border-box;z-index:2}
 .cam .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#6B7280;font-size:14px;background:#1B1F27}
 .chip{display:inline-flex;align-items:center;gap:6px;font-weight:600;border-radius:999px;white-space:nowrap}
 .chip svg{flex:none}
@@ -81,8 +82,8 @@ const ICON = {
 };
 
 let data = null, serverNow = 0, fetchedAt = 0, lastHtml = "", failed = 0, locale;
-const camImg = {}, camOk = {}, camTimer = {}, live = {}, liveFailedAt = {};
-let snapshotMs = 2000;
+const camImg = {}, camOk = {}, camTimer = {}, live = {}, liveFailedAt = {}, croppedThumbs = {};
+let snapshotMs = 2000, sleepMs = 0, lastInput = Date.now(), wakeLock = null, wakePending = false, swallowUntil = 0;
 let overrides = JSON.parse(localStorage.getItem("overrides") || "{}");
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -146,7 +147,9 @@ function swatch(t, printing) {
 function camBox(p, cls) {
   const note = p.state === "offline" ? "No camera while offline" : p.state === "denied" ? "No camera without access"
     : !p.cam ? "No camera" : !wantsLive(p) && camOk[p.id] === false ? "Camera not answering" : "";
-  return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}</div>`;
+  const src = croppedThumbs[p.thumb] || `/thumb/${p.id}?v=${p.thumb}`;
+  const thumb = p.thumb ? `<img class="thumb" data-thumb="${p.thumb}" src="${src}" alt="Sliced preview of ${esc(p.file)}">` : "";
+  return `<div class="cam ${cls}" data-cam="${p.id}">${note ? `<div class="note">${note}</div>` : ""}${thumb}</div>`;
 }
 function headline(p) {
   const k = kind(p), t = now();
@@ -154,19 +157,30 @@ function headline(p) {
   if (p.state === "paused") return { main: `${Math.floor(p.progress * 100)}%`, sub: `paused ${dur(t - p.since)}`, eta: p.left != null ? `${dur(p.left)} left` : "" };
   return { main: "", sub: "", eta: "", k };
 }
+// "at 9:12 PM" today, "on Dec 1" before that.
+function whenText(t) {
+  if (!t) return "";
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString() ? `at ${clock(t)}` : `on ${d.toLocaleDateString(locale, { month: "short", day: "numeric" })}`;
+}
 function lastJob(p) {
   const j = p.last;
   if (!j || !j.file) return "No jobs yet";
-  const sameDay = j.end && new Date(j.end * 1000).toDateString() === new Date().toDateString();
-  const when = !j.end ? "" : sameDay ? clock(j.end) : new Date(j.end * 1000).toLocaleDateString(locale, { month: "short", day: "numeric" });
   const words = { completed: "finished", cancelled: "cancelled", error: "failed", klippy_shutdown: "stopped", klippy_disconnect: "stopped", interrupted: "interrupted" }[j.status] || j.status;
-  return `${j.file}, ${words}${when ? (sameDay ? " at " : " on ") + when : ""}${j.duration ? `, ${dur(j.duration)}` : ""}`;
+  return `${j.file}, ${words}${j.end ? " " + whenText(j.end) : ""}${j.duration ? `, ${dur(j.duration)}` : ""}`;
+}
+// A finished or cancelled print: how long it took and when it ended.
+function doneBody(p, big) {
+  const j = p.last || {};
+  const ended = `${p.state === "complete" ? "Finished" : "Cancelled"}${j.end ? " " + whenText(j.end) : ""}`;
+  return `<div class="muted ell" style="font-size:${big ? 14 : 13}px">${esc(p.file || j.file)}</div>
+    ${j.duration ? `<div style="font-size:${big ? 30 : 22}px;font-weight:700">Took ${dur(j.duration)}</div>` : ""}
+    <div class="soft" style="font-size:${big ? 16 : 14}px">${esc(ended)}</div>`;
 }
 function stateText(p) {
   const k = kind(p);
   if (k.off) return `<div class="muted">Not answering. Probably switched off.</div>`;
   if (p.state === "klippy" || p.state === "denied") return `<div class="warn">${esc(p.message)}</div>`;
-  if (p.state === "complete" || p.state === "cancelled") return `<div class="soft">${esc(lastJob(p))}</div>`;
   return `<div class="soft">Ready to print.<br><span class="muted">Last: ${esc(lastJob(p))}</span></div>`;
 }
 
@@ -181,6 +195,7 @@ function renderBig(p) {
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><span style="font-size:28px;font-weight:700">${h.sub}</span><span class="soft" style="font-size:16px">${h.eta}</span></div>
     ${p.layer ? `<div class="muted" style="font-size:14px">Layer ${p.layer}${p.layers ? " / " + p.layers : ""}${p.multi ? ` · on T${p.tool}` : ""}</div>` : ""}`
     : p.state === "error" ? `<div class="warn" style="font-size:18px">${esc(p.message || "The print stopped with an error.")}</div><div class="muted ell" style="font-size:14px">${esc(p.file)}</div>`
+    : p.state === "complete" || p.state === "cancelled" ? doneBody(p, true)
     : `<div style="font-size:16px;line-height:1.5">${stateText(p)}</div>`;
   return `<div class="card big ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
     <div class="left">${camBox(p, "")}${k.off ? "" : `<div class="tools">${tools}</div>`}</div>
@@ -207,6 +222,7 @@ function renderCol(p) {
     <div class="bar"><i style="width:${(p.progress * 100).toFixed(1)}%"></i></div>
     <div class="muted ell" style="font-size:13px">${[p.layer ? `Layer ${p.layer}${p.layers ? " / " + p.layers : ""}` : "", h.eta].filter(Boolean).join(" · ")}</div>`
     : p.state === "error" ? `<div class="warn" style="font-size:14px">${esc(p.message || "The print stopped with an error.")}</div>`
+    : p.state === "complete" || p.state === "cancelled" ? doneBody(p, false)
     : `<div style="font-size:14px;line-height:1.45">${stateText(p)}</div>`;
   const sw = (p.tools || []).map((t) => swatch(t, k.active)).join("");
   return `<div class="card col ${k.attn ? "attn" : ""} ${k.off ? "off" : ""}">
@@ -229,7 +245,7 @@ function pill(p) {
   let fact = k.chip;
   if (p.state === "printing") fact = p.left != null ? `${dur(p.left)} left` : "Printing";
   else if (p.state === "paused") fact = `Paused ${dur(now() - p.since)}`;
-  else if (p.state === "complete" && p.last && p.last.end) fact = `Done at ${clock(p.last.end)}`;
+  else if (p.state === "complete" && p.last) fact = ["Done", p.last.end ? whenText(p.last.end) : "", p.last.duration ? `· took ${dur(p.last.duration)}` : ""].filter(Boolean).join(" ");
   else if (p.state === "standby") { const b = (p.temps || []).find((t) => t.label === "Bed"); fact = `Idle${b && b.t != null ? ` · bed ${Math.round(b.t)}°` : ""}`; }
   else if (p.state === "klippy") fact = "Klipper not ready";
   else if (p.state === "denied") fact = "Moonraker refused access";
@@ -344,6 +360,27 @@ async function connectWebrtc(id, s) {
   await post({ type: pc.localDescription.type, id: offer.id, sdp: pc.localDescription.sdp });
 }
 
+// Slicer thumbnails often show the whole plate with the parts small in it, so crop each one to its visible pixels.
+document.addEventListener("load", (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.thumb || img.dataset.thumb in croppedThumbs) return;
+  const key = img.dataset.thumb, w = img.naturalWidth, h = img.naturalHeight;
+  const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0);
+  const px = ctx.getImageData(0, 0, w, h).data;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (px[(y * w + x) * 4 + 3] > 16) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  }
+  if (x1 < 0) { croppedThumbs[key] = img.src; return; }
+  const side = Math.max(x1 - x0, y1 - y0) + 1, pad = Math.round(side * 0.08), size = side + 2 * pad;
+  const out = Object.assign(document.createElement("canvas"), { width: size, height: size });
+  out.getContext("2d").drawImage(canvas, x0, y0, x1 - x0 + 1, y1 - y0 + 1,
+    pad + (side - (x1 - x0 + 1)) / 2, pad + (side - (y1 - y0 + 1)) / 2, x1 - x0 + 1, y1 - y0 + 1);
+  croppedThumbs[key] = img.src = out.toDataURL();
+}, true);
+
 // camTimer[id] holds the running refresh loop's token; a loop whose token was replaced or removed stops.
 function syncCams(ids) {
   for (const id of Object.keys(camTimer)) if (!ids.includes(id)) { clearTimeout(camTimer[id].timer); delete camTimer[id]; }
@@ -391,11 +428,50 @@ async function poll() {
     const j = await r.json();
     serverNow = j.now; fetchedAt = Date.now(); failed = 0; locale = pickLocale(j.locale);
     snapshotMs = (j.snapshot_seconds || 2) * 1000;
+    sleepMs = (j.screen_sleep_minutes || 0) * 60000;
     data = { printers: demo ? applyDemo(j.printers) : j.printers };
+    const shownThumbs = new Set(data.printers.map((p) => p.thumb));
+    for (const key of Object.keys(croppedThumbs)) if (!shownThumbs.has(key)) delete croppedThumbs[key];
   } catch (e) { failed++; }
-  try { render(); } finally { setTimeout(poll, POLL_MS); }
+  try { render(); holdWake(data && data.printers.some(autoForward)); } finally { setTimeout(poll, POLL_MS); }
 }
 
+// The kiosk lets the display sleep after screen_sleep_minutes without a touch; a wake lock keeps it on while any printer
+// is printing, paused, failed or just finished.
+async function holdWake(on) {
+  if (on && !wakeLock && !wakePending && navigator.wakeLock && document.visibilityState === "visible") {
+    wakePending = true;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+      wakeLock = lock;
+    } catch (e) {
+      wakeLock = null;
+    } finally {
+      wakePending = false;
+    }
+  } else if (!on && wakeLock) {
+    const lock = wakeLock;
+    wakeLock = null;
+    lock.release();
+  }
+}
+// The tap that wakes a sleeping display only wakes it, so it can't press the button under the finger.
+function asleep() {
+  return sleepMs > 0 && !wakeLock && Date.now() - lastInput >= sleepMs;
+}
+document.addEventListener("pointerdown", () => {
+  if (asleep()) swallowUntil = Date.now() + 1500;
+  lastInput = Date.now();
+}, true);
+document.addEventListener("pointermove", () => { lastInput = Date.now(); }, true);
+document.addEventListener("click", (e) => {
+  if (Date.now() < swallowUntil) {
+    swallowUntil = 0;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+  }
+}, true);
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-back],[data-bring]");
   if (!b) return;

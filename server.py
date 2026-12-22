@@ -8,7 +8,9 @@ Standard library only; needs Python 3.11 or newer.
 import argparse
 import base64
 import email.utils
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import select
@@ -34,7 +36,7 @@ KEEPALIVE_S = 5
 STALE_FRAME_S = 15  # a Snapmaker monitor frame older than this means the camera monitor stopped
 
 SETTINGS = {"bind": "0.0.0.0", "port": 7180, "locale": "", "poll_seconds": 2.0, "offline_poll_seconds": 10.0,
-            "video": "live", "fps": 10.0, "snapshot_seconds": 2.0}
+            "video": "live", "fps": 10.0, "snapshot_seconds": 2.0, "screen_sleep_minutes": 10.0}
 PRINTER_KEYS = {"id", "name", "moonraker", "web", "camera", "chamber_sensor", "camera_keepalive", "video"}
 VIDEO_MODES = ("live", "snapshot")
 # Moonraker webcam services mapped to how the page plays them live; a new entry also needs a player in index.html.
@@ -74,6 +76,8 @@ def load_config(text):
         raise ValueError("fps must be more than 0 and at most 60")
     if cfg["snapshot_seconds"] < 0.5:
         raise ValueError("snapshot_seconds must be at least 0.5")
+    if cfg["screen_sleep_minutes"] < 0:
+        raise ValueError("screen_sleep_minutes must be 0 or more")
     printers = raw.get("printer")
     if not isinstance(printers, list) or not printers:
         raise ValueError("add at least one [[printer]] section")
@@ -156,6 +160,20 @@ def pick_camera(webcams, web):
         stream = absolute_url(cam.get("stream_url"), web) if kind else ""
         return snapshot, ((kind, stream) if stream else None)
     return "", None
+
+
+def pick_thumbnail(thumbnails, at_least=200):
+    """The relative path of the smallest thumbnail a browser can show that is at least `at_least` pixels on its
+    shorter side, else of the largest one; "" when there is none."""
+    usable = [t for t in thumbnails or [] if isinstance(t, dict) and t.get("relative_path")
+              and t["relative_path"].lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+              and isinstance(t.get("width"), int) and isinstance(t.get("height"), int)]
+    if not usable:
+        return ""
+    big_enough = [t for t in usable if min(t["width"], t["height"]) >= at_least]
+    if big_enough:
+        return min(big_enough, key=lambda t: t["width"] * t["height"])["relative_path"]
+    return max(usable, key=lambda t: t["width"] * t["height"])["relative_path"]
 
 
 def pace(due, now, gap):
@@ -377,6 +395,7 @@ class Printer:
         self.keepalive_at, self.restart_at = 0.0, 0.0
         self.cam_lock = threading.Lock()
         self.cam_bytes, self.cam_at = None, 0.0
+        self.thumb_url, self.thumb_bytes = "", None
 
     def snapshot(self):
         with self.lock:
@@ -427,13 +446,30 @@ class Printer:
 
     def metadata(self, filename):
         if filename != self.meta_for:
-            self.meta_for, self.meta = filename, {}
+            self.meta_for, self.meta, self.thumb_url = filename, {}, ""
             if filename:
                 try:
                     self.meta = moonraker(f"{self.base}/server/files/metadata?filename={urllib.parse.quote(filename)}")
                 except (OSError, ValueError, KeyError):
                     pass
+                thumb = pick_thumbnail(self.meta.get("thumbnails"))
+                if thumb:  # thumbnail paths are relative to the G-code file's folder
+                    folder = filename.rsplit("/", 1)[0] + "/" if "/" in filename else ""
+                    self.thumb_url = f"{self.base}/server/files/gcodes/{urllib.parse.quote(folder + thumb)}"
         return self.meta
+
+    def thumb_key(self):
+        return hashlib.sha1(self.thumb_url.encode()).hexdigest()[:10] if self.thumb_url else ""
+
+    def thumbnail(self, key):
+        """The current print's thumbnail and its type, when `key` still names it."""
+        url = self.thumb_url
+        if not url or key != self.thumb_key():
+            raise FileNotFoundError("no such thumbnail")
+        cached = self.thumb_bytes
+        if not cached or cached[0] != url:
+            cached = self.thumb_bytes = (url, fetch(url, timeout=4)[0])
+        return cached[1], mimetypes.guess_type(urllib.parse.urlsplit(url).path)[0] or "image/png"
 
     def history(self, state):
         now = time.time()
@@ -444,7 +480,7 @@ class Printer:
                 jobs = moonraker(f"{self.base}/server/history/list?limit=1&order=desc")["jobs"]
                 j = jobs[0] if jobs else None
                 self.last_job = j and {"file": pretty_file(j.get("filename")), "status": j.get("status"),
-                                       "end": j.get("end_time"), "duration": j.get("print_duration")}
+                                       "end": j.get("end_time"), "duration": j.get("total_duration")}
             except (OSError, ValueError, KeyError):
                 pass
         return self.last_job
@@ -519,12 +555,13 @@ class Printer:
             return
         state = (status.get("print_stats") or {}).get("state")
         filename = (status.get("print_stats") or {}).get("filename") or ""
-        meta = self.metadata(filename) if state in ("printing", "paused") else {}
+        meta = self.metadata(filename) if state in ("printing", "paused", "complete", "cancelled", "error") else {}
         spool = self.active_spool() if len(self.extruders) == 1 else None
         view = make_view(self.cfg, status, self.extruders, self.chamber, meta,
                          tool_list(status, self.extruders, spool))
         view["last"] = self.history(view["state"])
         view.update(self.camera_fields())
+        view["thumb"] = self.thumb_key() if meta else ""
         if view["state"] == "klippy":
             self.discovered = False
         self.publish(view)
@@ -569,6 +606,7 @@ def make_handler(printers, settings):
                     self.reply(200, page.read_bytes(), "text/html; charset=utf-8")
                 elif path == "/api/state":
                     body = {"now": time.time(), "locale": settings["locale"], "snapshot_seconds": settings["snapshot_seconds"],
+                            "screen_sleep_minutes": settings["screen_sleep_minutes"],
                             "printers": [p.snapshot() for p in printers]}
                     self.reply(200, json.dumps(body).encode(), "application/json")
                 elif path.startswith("/cam/") and path[5:] in by_id:
@@ -580,6 +618,12 @@ def make_handler(printers, settings):
                         self.reply(200, p.camera(), "image/jpeg")
                     except OSError:
                         self.reply(502, b"camera not answering", "text/plain")
+                elif path.startswith("/thumb/") and path[7:] in by_id:
+                    key = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("v", [""])[0]
+                    try:  # each thumbnail has its own ?v= key, so caching it is safe
+                        self.reply(200, *by_id[path[7:]].thumbnail(key), cache="max-age=86400")
+                    except OSError:
+                        self.reply(404, b"no thumbnail", "text/plain")
                 elif path.startswith("/live/") and path[6:] in by_id and by_id[path[6:]].snapshot().get("cam"):
                     url = by_id[path[6:]].live("mjpeg")
                     if url:
@@ -652,11 +696,11 @@ def make_handler(printers, settings):
             except OSError:
                 return True
 
-        def reply(self, code, body, ctype):
+        def reply(self, code, body, ctype, cache="no-store"):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
             self.end_headers()
             self.wfile.write(body)
 

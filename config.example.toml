@@ -23,6 +23,10 @@ fps = 10
 # Seconds between pictures from a camera that has no live stream, or whose stream failed.
 snapshot_seconds = 2
 
+# Minutes without a touch before deploy/kiosk.sh lets the attached display sleep, while no printer is printing, paused,
+# failed or just finished; 0 keeps it on. A tap wakes it without pressing anything on the page.
+screen_sleep_minutes = 10
+
 # One [[printer]] section per printer, in the order they appear on screen.
 [[printer]]
 name = "Voron 2.4"
