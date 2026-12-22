@@ -6,19 +6,21 @@ Printers that are printing fill the screen, with their camera, the slicer's prev
 
 Every state is shown with a word and an icon, so you never have to tell states apart by colour.
 
-![One printer printing: a large camera view, its four loaded spools, progress, time left and temperatures, with the idle printers in the strip below](docs/one-printing.png)
+![One printer printing: a large camera view with the slicer's preview in the corner, its four loaded spools, progress, time left and temperatures, with the other printers in the strip below](docs/one-printing.png)
 
 | Two printing | Three printing |
 |---|---|
 | ![Two printers printing side by side](docs/two-printing.png) | ![Three printers printing in three columns](docs/three-printing.png) |
-| **A paused print** | **An idle printer tapped forward** |
-| ![The second printer paused on a filament runout, with an orange border and the word Paused](docs/paused.png) | ![An idle printer brought forward next to one that is printing, showing its last job](docs/brought-forward.png) |
+| **Preparing, before the first layer** | **A paused print** |
+| ![A print preparing: it says Preparing and what it's heating, with the time left and finish time](docs/preparing.png) | ![The second printer paused on a filament runout, with an orange border and the word Paused](docs/paused.png) |
+| **A finished print** | **The settings panel** |
+| ![A finished print showing how long it took and when it finished](docs/done.png) | ![The settings panel with large touch controls for the screen, cameras, time estimates and each printer](docs/settings.png) |
 
 Nothing printing:
 
-![Nothing printing: every printer waits in the strip along the bottom](docs/nothing-printing.png)
+![Nothing printing: every printer waits in the strip along the bottom, next to the settings button and the clock](docs/nothing-printing.png)
 
-These were taken on a 1024×600 Raspberry Pi touchscreen. The cameras are live, and the print jobs come from the demo mode described below.
+These were taken on a 1024×600 Raspberry Pi touchscreen. The cameras are live; the print jobs and their previews come from the demo mode described below.
 
 ## What it reads
 
@@ -103,7 +105,7 @@ Each open page is one more WebRTC viewer of the camera, and Fluidd or Mainsail c
 
 ## Trying layouts
 
-Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion.
+Add `?demo=1`, `?demo=2` or `?demo=3` to the address to fake that many printers printing. `?demo=paused` fakes two printers printing, with the second one paused, and `?demo=preparing` fakes one heating up before its first extrusion, and `?demo=done` fakes one that just finished. Demo prints show a sample slicer preview.
 
 ## Security
 
